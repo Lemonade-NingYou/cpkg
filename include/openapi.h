@@ -16,44 +16,23 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#ifndef OPENAPI_H
-#define OPENAPI_H
+#ifndef CPKG_OPENAPI_H
+#define CPKG_OPENAPI_H
 
 #include <stdbool.h>
 #include <stdio.h>
 
-/**
- * @brief 将项目构建为 .cpl 包文件。
- * @param BuildPath 包含 config.txt 的项目目录路径。
- * @return 成功返回 0，失败返回非零错误码（参见 outerror.h）。
- */
-int CPKG_build(char *BuildPath);
+// `cpkg -V` 输出的版本号，必须与 CMakeLists.txt 中的 CPKG_VERSION 保持一致。
+#define CPKG_VERSION "2.0.0-beta"
 
-/**
- * @brief 安装 .cpl 包到系统目录（/usr/lib/... 和 /usr/include/...）。
- * @param InstallPath .cpl 包文件的路径。
- * @return 成功返回 0，失败返回非零错误码。
- */
-int CPKG_install(char *InstallPath);
+/* 把 `build_path` 处的项目打包成 .cpl 文件。
+ * 以下所有入口成功时返回 Successful (0)，失败时返回 ErrorInfo 错误码。 */
+int CPKG_build (char *build_path);
+int CPKG_install (char *install_path);
+int CPKG_remove (char *pocket_name);
+int CPKG_list (void);
 
-/**
- * @brief 卸载已安装的包（根据记录文件删除已安装文件）。
- * @param PocketName 要卸载的包名（与记录文件名对应）。
- * @return 成功返回 0，失败返回非零错误码。
- */
-int CPKG_remove(char *PocketName);
+/* 渲染已安装包的手册。`node` 用于选择章节，目前尚未实现，请传 NULL。 */
+int CPKG_manual (const char *pocket_name, char *node);
 
-/**
- * @brief 列出所有已安装的包。
- * @return 成功返回 Successful (0)，失败返回错误码（如目录打开失败）。
- */
-int CPKG_list(void);
-
-/**
- * @brief 显示指定包的手册信息。
- * @param PocketName 要显示手册的包名。
- * @param node 指定的节点路径。
- * @return 成功返回 0，失败返回非零错误码。
- */
-int CPKG_manual(const char *PocketName, char *node);
-#endif // OPENAPI_H
+#endif /* CPKG_OPENAPI_H */

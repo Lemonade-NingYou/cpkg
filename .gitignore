@@ -245,6 +245,7 @@ coverage/
 *.gcda
 *.gcno
 *.gcov
+tests/
 
 # ============================================
 # 版本控制
@@ -252,9 +253,6 @@ coverage/
 
 # Git
 .git/
-.gitattributes
-.gitignore
-.gitmodules
 
 # SVN
 .svn/

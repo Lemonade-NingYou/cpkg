@@ -16,65 +16,69 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#ifndef OUTERROR_H
-#define OUTERROR_H
+#ifndef CPKG_OUTERROR_H
+#define CPKG_OUTERROR_H
 
-/**
- * @brief 所有错误码枚举，按功能模块分组。
- */
-typedef enum ErrorInfo {
-    Successful = 0,                      ///< 操作成功
+/* 所有 CPKG_* 入口函数的返回码。
+ *
+ * 数值属于公开接口：它们会直接成为进程退出码。禁止重排已有成员；
+ * 新错误码只能在所属分段的末尾追加，并同步在 ErrorArg () 中添加分支。 */
+typedef enum ErrorInfo
+{
+    Successful = 0,           // 操作成功
 
-    // -------- build 阶段错误 (1~15) --------
-    ReadConfigFile = 1,                  ///< 无法读取 config.txt
-    ChangeDir,                           ///< 切换目录失败
-    CreateCpkgDir,                       ///< 无法创建 .cpkg 目录
-    CreateConfigJsonFile,                ///< 无法创建 .cpkg/config.json
-    CreateLibsDir,                       ///< 无法创建 .cpkg/libs 目录
-    LibNotExist,                         ///< 库文件不存在或匹配失败
-    CreateIncludeDir,                    ///< 无法创建 .cpkg/include 目录
-    IncludeNotExist,                     ///< 头文件不存在或匹配失败
-    GzipConfigFile,                      ///< 压缩 config.json 失败
-    MemoryAllocError,                    ///< 内存分配失败
-    HashComputeError,                    ///< SHA‑256 计算失败
-    GzipPocketFile,                      ///< 压缩 libs/include 目录失败
-    ParseConfigFormat,                   ///< 解析配置文件格式错误
-    CreateEndFile,                       ///< 创建最终 .cpl 文件失败
-    ManualNotExist,                      ///< 手册文件不存在
-    CreateManualDir,                     ///< 无法创建手册目录
+    // ---------------- build 构建阶段 (1..19) ----------------
+    ReadConfigFile = 1,       // 无法读取或解析 config.txt
+    ChangeDir = 2,            // 无法进入项目目录
+    CreateCpkgDir = 3,        // 无法创建 .cpkg 工作目录
+    CreateConfigJsonFile = 4, // 无法创建 .cpkg/config.json
+    CreateLibsDir = 5,        // 无法创建 .cpkg/libs 目录
+    LibNotExist = 6,          // 没有库文件匹配 files.libs 中的模式
+    CreateIncludeDir = 7,     // 无法创建 .cpkg/include 目录
+    IncludeNotExist = 8,      // 没有头文件匹配 files.include 中的模式
+    GzipConfigFile = 9,       // 无法压缩 config.json
+    MemoryAllocError = 10,    // 内存分配失败
+    HashComputeError = 11,    // SHA-256 计算失败
+    GzipPocketFile = 12,      // 无法压缩 libs/include/manual 载荷
+    ParseConfigFormat = 13,   // 无法把配置序列化为 JSON
+    CreateEndFile = 14,       // 无法创建最终的 .cpl 文件
+    ManualNotExist = 15,      // 没有手册文件匹配 files.manual 中的模式
+    CreateManualDir = 16,     // 无法创建 .cpkg/manual 目录
+    InvalidPackageName = 17,  // 包名含有对路径不安全的字符
 
-    // -------- install 阶段错误 (16~32) --------
-    OpenCPLFile,                         ///< 无法打开 .cpl 包文件
-    ReadHashError,                       ///< 读取包内哈希值失败
-    InvalidMagicError,                   ///< 魔术字不匹配，非有效 .cpl 包
-    ReadJsonSizeError,                   ///< 读取 JSON 数据块大小失败
-    ReadJsonMemoryError,                 ///< 读取压缩的 JSON 数据失败
-    ReadPocketSizeError,                 ///< 读取 Pocket 数据块大小失败
-    ReadPocketMemoryError,               ///< 读取压缩的 Pocket 数据失败
-    HashMismatchError,                   ///< 哈希校验不通过（包损坏或被篡改）
-    DecompressJsonError,                 ///< 解压 config.json 失败
-    WriteTempConfigError,                ///< 写入临时配置文件失败
-    ParseConfigError,                    ///< 解析 config.json 内容失败（JSON 无效）
-    DecompressPocketError,               ///< 解压 Pocket 数据到临时目录失败
-    InstallLibsError,                    ///< 安装库文件失败
-    InstallIncludeError,                 ///< 安装头文件失败
-    CreateManifestError,                 ///< 创建安装记录文件失败
-    CreateTempDirError,                  ///< 创建临时目录失败
-    ReadRecordInformationError,          ///< 读取安装记录文件失败
-    InstallManualsError,                  ///< 安装手册文件失败
+    // ---------------- install 安装阶段 (20..39) ----------------
+    OpenCPLFile = 20,                // 无法打开 .cpl 包文件
+    ReadHashError = 21,              // 无法读取包内的 SHA-256 摘要
+    InvalidMagicError = 22,          // 魔术字不符，不是 .cpl 包
+    ReadJsonSizeError = 23,          // 无法读取配置块长度
+    ReadJsonMemoryError = 24,        // 无法读取压缩的配置块
+    ReadPocketSizeError = 25,        // 无法读取载荷块长度
+    ReadPocketMemoryError = 26,      // 无法读取压缩的载荷块
+    HashMismatchError = 27,          // 摘要不符：包已损坏或被篡改
+    DecompressJsonError = 28,        // 无法解压配置块
+    WriteTempConfigError = 29,       // 无法写入临时配置
+    ParseConfigError = 30,           // 无法解析包内嵌的配置
+    DecompressPocketError = 31,      // 无法解压载荷归档
+    InstallLibsError = 32,           // 无法安装库文件
+    InstallIncludeError = 33,        // 无法安装头文件
+    CreateManifestError = 34,        // 无法写入安装清单
+    CreateTempDirError = 35,         // 无法创建临时目录
+    ReadRecordInformationError = 36, // 无法读取安装清单
+    InstallManualsError = 37,        // 无法安装手册文件
+    PermissionError = 38,            // 该操作需要 root 权限
 
-    // remove
-    RemoveFilesError,                    ///< 删除文件失败（卸载时）
+    // ---------------- remove 卸载阶段 (40..49) ----------------
+    RemoveFilesError = 40, // 有一个或多个文件无法删除
 
-    // manual
-    NoTranslationManual,                 ///< 手册不存在
-    CantOpenManual,                     ///< 无法打开手册文件
+    // ---------------- list 列表阶段 (50..54) ----------------
+    OpenWorkDirError = 50, // 无法打开清单目录
+
+    // ---------------- manual 手册阶段 (60..64) ----------------
+    NoTranslationManual = 60, // 该包没有安装手册
+    CantOpenManual = 61,      // 无法打开手册文件
 } ErrorInfo;
 
-/**
- * @brief 根据错误码输出对应的错误信息到 stderr。
- * @param errorCode 错误码（ErrorInfo 枚举值）。
- */
-void ErrorArg(int errorCode);
+/* 把错误码对应的中文说明输出到 stderr。 */
+void ErrorArg (int error_code);
 
-#endif // OUTERROR_H
+#endif /* CPKG_OUTERROR_H */

@@ -16,1169 +16,1992 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#define _GNU_SOURCE
-#define _XOPEN_SOURCE 500
-#include "utils.h"
-#include "outerror.h"
 
-#include <cjson/cJSON.h>
+// 下文用到的 POSIX/GNU 扩展：strdup (3)、strndup (3)、open_memstream (3)、
+// nftw (3)、dirname (3)、fchmod (2)、fcntl (2) 记录锁。
+#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
+
 #include <archive.h>
 #include <archive_entry.h>
+#include <cjson/cJSON.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ftw.h>
 #include <glob.h>
+#include <libgen.h>
 #include <limits.h>
 #include <openssl/evp.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <yaml.h>
-#include <libgen.h>
 
-/* ---------- 全局变量 ---------- */
-static int lock_fd = -1;
-static const char **g_dst_bases;
+#include "utils.h"
+#include "outerror.h"
+
+// ---------------- 模块状态 ----------------
+
+static int g_lock_fd = -1;
+
+// 下列 nftw (3) 回调所使用的上下文。
+static uint64_t g_dir_size_total;
+static const char *const *g_dst_bases;
 static int g_dst_count;
 static InstallList *g_install_list;
-static const char *g_src_dir;   /* 用于 install_dir_to_multi 计算相对路径 */
+static const char *g_src_dir;
 
-/* ---------- 内部辅助函数 ---------- */
-static void free_str_array(char** arr, int count) {
-    if (!arr) return;
-    for (int i = 0; i < count; i++) free(arr[i]);
-    free(arr);
+// ---------------- 小型工具 ----------------
+
+static void
+FreeStringArray (char **array, int count)
+{
+    int i;
+
+    if (array == NULL)
+        return;
+
+    for (i = 0; i < count; i++)
+        free (array[i]);
+    free (array);
 }
 
-static void safe_strcpy(char* dest, const char* src, size_t dest_size) {
-    if (!dest || !src) return;
-    strncpy(dest, src, dest_size - 1);
+static void
+SafeStrcpy (char *dest, const char *src, size_t dest_size)
+{
+    if (dest == NULL || src == NULL || dest_size == 0)
+        return;
+
+    strncpy (dest, src, dest_size - 1);
     dest[dest_size - 1] = '\0';
 }
 
-/* 递归创建目录，等价于 mkdir -p。成功或已存在返回 0，失败返回 -1。 */
-static int mkdir_p(const char *path) {
-    if (!path || path[0] == '\0') return -1;
+/* 递归创建目录，等价于 `mkdir -p`。成功返回 0。 */
+static int
+MakeDirs (const char *path)
+{
+    char buffer[PATH_MAX];
+    size_t len;
+    char *cursor;
 
-    char tmp[PATH_MAX];
-    size_t len = strlen(path);
-    if (len >= sizeof(tmp)) return -1;
-    memcpy(tmp, path, len + 1);
+    if (path == NULL || path[0] == '\0')
+        return -1;
 
-    /* 去掉末尾多余的 '/'，但保留根 "/" */
-    while (len > 1 && tmp[len - 1] == '/') {
-        tmp[--len] = '\0';
+    len = strlen (path);
+    if (len >= sizeof (buffer))
+        return -1;
+    memcpy (buffer, path, len + 1);
+
+    while (len > 1 && buffer[len - 1] == '/')
+        buffer[--len] = '\0';
+
+    for (cursor = buffer + 1; *cursor != '\0'; cursor++)
+    {
+        if (*cursor != '/')
+            continue;
+
+        *cursor = '\0';
+        if (mkdir (buffer, 0755) != 0 && errno != EEXIST)
+            return -1;
+        *cursor = '/';
     }
 
-    for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
-            *p = '\0';
-            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
-            *p = '/';
-        }
-    }
-    if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+    if (mkdir (buffer, 0755) != 0 && errno != EEXIST)
+        return -1;
+
     return 0;
 }
 
-static const char* scalar_value(yaml_document_t* doc, yaml_node_t* node) {
-    if (!node || node->type != YAML_SCALAR_NODE) return NULL;
-    return (const char*)node->data.scalar.value;
+/* 创建 `path` 的父目录（不创建 `path` 自身）。 */
+static int
+MakeParentDirs (const char *path)
+{
+    char buffer[PATH_MAX];
+    char *slash = NULL;
+
+    if (path == NULL || strlen (path) >= sizeof (buffer))
+        return -1;
+
+    strcpy (buffer, path);
+    slash = strrchr (buffer, '/');
+    if (slash == NULL || slash == buffer)
+        return 0;
+
+    *slash = '\0';
+    return MakeDirs (buffer);
 }
 
-static char** parse_sequence(yaml_document_t* doc, yaml_node_t* seq_node, int* out_count) {
-    if (!seq_node || seq_node->type != YAML_SEQUENCE_NODE) {
-        *out_count = 0;
+// ---------------- YAML 辅助 ----------------
+
+static const char *
+ScalarValue (yaml_node_t *node)
+{
+    if (node == NULL || node->type != YAML_SCALAR_NODE)
         return NULL;
-    }
-    int count = seq_node->data.sequence.items.top - seq_node->data.sequence.items.start;
-    if (count == 0) {
-        *out_count = 0;
+
+    return (const char *) node->data.scalar.value;
+}
+
+/* 把 YAML 标量复制到 `dest`；当 `node` 不是标量时保持 `dest` 不变。 */
+static void
+CopyScalar (yaml_node_t *node, char *dest, size_t dest_size)
+{
+    const char *value = ScalarValue (node);
+
+    if (value != NULL)
+        SafeStrcpy (dest, value, dest_size);
+}
+
+/* 把 YAML 标量序列转换为以 NULL 结尾的字符串数组。 */
+static char **
+ParseSequence (yaml_document_t *document, yaml_node_t *sequence, int *out_count)
+{
+    char **array = NULL;
+    yaml_node_item_t *item;
+    int count;
+    int index;
+
+    *out_count = 0;
+    if (sequence == NULL || sequence->type != YAML_SEQUENCE_NODE)
         return NULL;
-    }
-    char** arr = malloc(sizeof(char*) * count);
-    if (!arr) {
-        *out_count = 0;
+
+    count = (int) (sequence->data.sequence.items.top - sequence->data.sequence.items.start);
+    if (count <= 0)
         return NULL;
-    }
-    int idx = 0;
-    yaml_node_item_t* item;
-    for (item = seq_node->data.sequence.items.start; item < seq_node->data.sequence.items.top; item++, idx++) {
-        yaml_node_t* elem = yaml_document_get_node(doc, *item);
-        if (elem && elem->type == YAML_SCALAR_NODE) {
-            arr[idx] = strdup((const char*)elem->data.scalar.value);
-            if (!arr[idx]) {
-                for (int i = 0; i < idx; i++) free(arr[i]);
-                free(arr);
-                *out_count = 0;
-                return NULL;
-            }
-        } else {
-            arr[idx] = strdup("");
+
+    array = malloc (sizeof (char *) * (size_t) count);
+    if (array == NULL)
+        return NULL;
+
+    index = 0;
+    for (item = sequence->data.sequence.items.start; item < sequence->data.sequence.items.top;
+         item++, index++)
+    {
+        yaml_node_t *element = yaml_document_get_node (document, *item);
+        const char *value = "";
+
+        if (element != NULL && element->type == YAML_SCALAR_NODE)
+            value = (const char *) element->data.scalar.value;
+
+        array[index] = strdup (value);
+        if (array[index] == NULL)
+        {
+            FreeStringArray (array, index);
+            return NULL;
         }
     }
+
     *out_count = count;
-    return arr;
+    return array;
 }
 
-static bool parse_bool(const char* str) {
-    if (!str) return false;
-    if (strcmp(str, "true") == 0 || strcmp(str, "yes") == 0 ||
-        strcmp(str, "on") == 0 || strcmp(str, "1") == 0) {
-        return true;
+static bool
+ParseBool (const char *text)
+{
+    if (text == NULL)
+        return false;
+
+    return strcmp (text, "true") == 0 || strcmp (text, "yes") == 0 || strcmp (text, "on") == 0 ||
+           strcmp (text, "1") == 0;
+}
+
+/* 把 YAML 映射中的标量成员复制进 `config`。 */
+static void
+ReadScalarFields (yaml_document_t *document, yaml_node_t *root, Config *config)
+{
+    yaml_node_pair_t *pair;
+
+    for (pair = root->data.mapping.pairs.start; pair < root->data.mapping.pairs.top; pair++)
+    {
+        yaml_node_t *key_node = yaml_document_get_node (document, pair->key);
+        yaml_node_t *value_node = yaml_document_get_node (document, pair->value);
+        const char *key;
+        const char *value;
+
+        if (key_node == NULL || value_node == NULL || key_node->type != YAML_SCALAR_NODE)
+            continue;
+
+        key = (const char *) key_node->data.scalar.value;
+        value = ScalarValue (value_node);
+
+        if (strcmp (key, "PocketName") == 0)
+            CopyScalar (value_node, config->pocket_name, sizeof (config->pocket_name));
+        else if (strcmp (key, "version") == 0)
+            CopyScalar (value_node, config->version, sizeof (config->version));
+        else if (strcmp (key, "license") == 0)
+            CopyScalar (value_node, config->license, sizeof (config->license));
+        else if (strcmp (key, "description") == 0)
+            CopyScalar (value_node, config->description, sizeof (config->description));
+        else if (strcmp (key, "homepage") == 0)
+            CopyScalar (value_node, config->homepage, sizeof (config->homepage));
+        else if (strcmp (key, "repository") == 0)
+            CopyScalar (value_node, config->repository, sizeof (config->repository));
+        else if (strcmp (key, "authors") == 0)
+            config->authors = ParseSequence (document, value_node, &config->author_count);
+        else if (strcmp (key, "strict") == 0)
+            config->strict = ParseBool (value);
+        else if (strcmp (key, "flatten") == 0)
+            config->flatten = ParseBool (value);
+        else if (strcmp (key, "ignore_hidden") == 0)
+            config->ignore_hidden = ParseBool (value);
+        else if (strcmp (key, "follow_symlinks") == 0)
+            config->follow_symlinks = ParseBool (value);
     }
-    return false;
 }
 
-/* ---------- ChangeStructToJson 辅助 ---------- */
-static void fwrite_json_string(FILE* f, const char* s) {
-    if (!s) return;
-    fputc('"', f);
-    while (*s) {
-        unsigned char ch = *s++;
-        switch (ch) {
-            case '"':  fputs("\\\"", f); break;
-            case '\\': fputs("\\\\", f); break;
-            case '\b': fputs("\\b", f);  break;
-            case '\f': fputs("\\f", f);  break;
-            case '\n': fputs("\\n", f);  break;
-            case '\r': fputs("\\r", f);  break;
-            case '\t': fputs("\\t", f);  break;
-            default:
-                if (ch < 0x20) fprintf(f, "\\u%04x", ch);
-                else fputc(ch, f);
-                break;
+/* 把 `files:` 的各个键映射到 `config` 中对应的模式数组。 */
+static void
+ReadFilePatterns (yaml_document_t *document, yaml_node_t *mapping, Config *config)
+{
+    yaml_node_pair_t *entry;
+
+    if (mapping == NULL || mapping->type != YAML_MAPPING_NODE)
+        return;
+
+    for (entry = mapping->data.mapping.pairs.start; entry < mapping->data.mapping.pairs.top;
+         entry++)
+    {
+        yaml_node_t *name_node = yaml_document_get_node (document, entry->key);
+        yaml_node_t *list_node = yaml_document_get_node (document, entry->value);
+        const char *name;
+
+        if (name_node == NULL || name_node->type != YAML_SCALAR_NODE)
+            continue;
+
+        name = (const char *) name_node->data.scalar.value;
+
+        if (strcmp (name, "include") == 0)
+            config->include_patterns = ParseSequence (document, list_node, &config->include_count);
+        else if (strcmp (name, "libs") == 0)
+            config->lib_patterns = ParseSequence (document, list_node, &config->lib_count);
+        else if (strcmp (name, "manual") == 0)
+            config->manual_patterns = ParseSequence (document, list_node, &config->manual_count);
+        else if (strcmp (name, "exclude") == 0)
+            config->exclude_patterns = ParseSequence (document, list_node, &config->exclude_count);
+        else if (strcmp (name, "special") == 0)
+            config->special_files = ParseSequence (document, list_node, &config->special_count);
+    }
+}
+
+/* 把 `default_dirs:` 的各个键映射到目标目录名。 */
+static void
+ReadDefaultDirs (yaml_document_t *document, yaml_node_t *mapping, Config *config)
+{
+    yaml_node_pair_t *entry;
+
+    if (mapping == NULL || mapping->type != YAML_MAPPING_NODE)
+        return;
+
+    for (entry = mapping->data.mapping.pairs.start; entry < mapping->data.mapping.pairs.top;
+         entry++)
+    {
+        yaml_node_t *name_node = yaml_document_get_node (document, entry->key);
+        yaml_node_t *dir_node = yaml_document_get_node (document, entry->value);
+        const char *name;
+
+        if (name_node == NULL || name_node->type != YAML_SCALAR_NODE)
+            continue;
+
+        name = (const char *) name_node->data.scalar.value;
+
+        if (strcmp (name, "libs") == 0)
+            CopyScalar (dir_node, config->default_libs_dir, sizeof (config->default_libs_dir));
+        else if (strcmp (name, "include") == 0)
+            CopyScalar (dir_node, config->default_include_dir,
+                        sizeof (config->default_include_dir));
+        else if (strcmp (name, "manual") == 0)
+            CopyScalar (dir_node, config->default_manual_dir, sizeof (config->default_manual_dir));
+    }
+}
+
+/* 遍历顶层映射，分发 `files:` 与 `default_dirs:` 两个子映射。 */
+static void
+ReadMappingFields (yaml_document_t *document, yaml_node_t *root, Config *config)
+{
+    yaml_node_pair_t *pair;
+
+    ReadScalarFields (document, root, config);
+
+    for (pair = root->data.mapping.pairs.start; pair < root->data.mapping.pairs.top; pair++)
+    {
+        yaml_node_t *key_node = yaml_document_get_node (document, pair->key);
+        yaml_node_t *value_node = yaml_document_get_node (document, pair->value);
+        const char *key;
+
+        if (key_node == NULL || value_node == NULL || key_node->type != YAML_SCALAR_NODE)
+            continue;
+
+        key = (const char *) key_node->data.scalar.value;
+
+        if (strcmp (key, "files") == 0)
+            ReadFilePatterns (document, value_node, config);
+        else if (strcmp (key, "default_dirs") == 0)
+            ReadDefaultDirs (document, value_node, config);
+    }
+}
+
+// ---------------- JSON 输出 ----------------
+
+void
+fprint_json_string (FILE *stream, const char *text)
+{
+    const unsigned char *cursor;
+
+    if (text == NULL)
+    {
+        fputs ("null", stream);
+        return;
+    }
+
+    fputc ('"', stream);
+    for (cursor = (const unsigned char *) text; *cursor != '\0'; cursor++)
+    {
+        if (*cursor == '"')
+        {
+            fputs ("\\\"", stream);
+        }
+        else if (*cursor == '\\')
+        {
+            fputs ("\\\\", stream);
+        }
+        else if (*cursor == '\n')
+        {
+            fputs ("\\n", stream);
+        }
+        else if (*cursor == '\r')
+        {
+            fputs ("\\r", stream);
+        }
+        else if (*cursor == '\t')
+        {
+            fputs ("\\t", stream);
+        }
+        else if (*cursor < 0x20)
+        {
+            fprintf (stream, "\\u%04x", *cursor);
+        }
+        else
+        {
+            fputc (*cursor, stream);
         }
     }
-    fputc('"', f);
+    fputc ('"', stream);
 }
 
-static void fwrite_json_array(FILE* f, char** arr, int count, int indent_level) {
-    if (count == 0 || !arr) { fputs("[]", f); return; }
-    fputs("[\n", f);
-    for (int i = 0; i < count; i++) {
-        for (int j = 0; j < indent_level + 2; j++) fputc(' ', f);
-        fwrite_json_string(f, arr[i]);
-        if (i < count - 1) fputc(',', f);
-        fputc('\n', f);
+static void
+FprintJsonArray (FILE *stream, char **array, int count)
+{
+    int i;
+
+    if (count <= 0 || array == NULL)
+    {
+        fputs ("[]", stream);
+        return;
     }
-    for (int j = 0; j < indent_level; j++) fputc(' ', f);
-    fputc(']', f);
+
+    fputs ("[\n", stream);
+    for (i = 0; i < count; i++)
+    {
+        fputs ("    ", stream);
+        fprint_json_string (stream, array[i]);
+        fputs (i + 1 < count ? ",\n" : "\n", stream);
+    }
+    fputs ("  ]", stream);
 }
 
-/* ---------- 公共 API ---------- */
-Config* ReadConfig(const char* ConfigPath) {
-    FILE* fh = fopen(ConfigPath, "rb");
-    if (!fh) {
-        fprintf(stderr, "Failed to open config file '%s': %s\n", ConfigPath, strerror(errno));
-        return NULL;
-    }
-    Config* cfg = calloc(1, sizeof(Config));
-    if (!cfg) { fclose(fh); fprintf(stderr, "Memory allocation failed\n"); return NULL; }
-    safe_strcpy(cfg->default_libs_dir, "libs", sizeof(cfg->default_libs_dir));
-    safe_strcpy(cfg->default_include_dir, "include", sizeof(cfg->default_include_dir));
-    safe_strcpy(cfg->default_manual_dir, "manual", sizeof(cfg->default_manual_dir));
-    cfg->ignore_hidden = true;
-    cfg->follow_symlinks = false;
+// ---------------- 安装路径推导 ----------------
 
-    yaml_parser_t parser;
-    yaml_document_t document;
-    yaml_parser_initialize(&parser);
-    yaml_parser_set_input_file(&parser, fh);
-    if (!yaml_parser_load(&parser, &document)) {
-        fprintf(stderr, "Failed to parse YAML file: %s\n", ConfigPath);
-        yaml_parser_delete(&parser);
-        fclose(fh);
-        free(cfg);
-        return NULL;
-    }
-    yaml_node_t* root = yaml_document_get_root_node(&document);
-    if (!root || root->type != YAML_MAPPING_NODE) {
-        fprintf(stderr, "Root node is not a mapping\n");
-        yaml_document_delete(&document);
-        yaml_parser_delete(&parser);
-        fclose(fh);
-        free(cfg);
-        return NULL;
-    }
-    yaml_node_pair_t* pair;
-    for (pair = root->data.mapping.pairs.start; pair < root->data.mapping.pairs.top; pair++) {
-        yaml_node_t* key_node = yaml_document_get_node(&document, pair->key);
-        yaml_node_t* val_node = yaml_document_get_node(&document, pair->value);
-        if (!key_node || key_node->type != YAML_SCALAR_NODE) continue;
-        const char* key = (const char*)key_node->data.scalar.value;
+/* 统计 `count` 个 glob 模式一共匹配到多少个文件。 */
+static int
+CountMatches (const char **patterns, int count)
+{
+    int total = 0;
+    int i;
 
-        if (strcmp(key, "PocketName") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->PocketName, v, sizeof(cfg->PocketName));
-        } else if (strcmp(key, "version") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->version, v, sizeof(cfg->version));
-        } else if (strcmp(key, "authors") == 0) {
-            cfg->authors = parse_sequence(&document, val_node, &cfg->author_count);
-        } else if (strcmp(key, "license") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->license, v, sizeof(cfg->license));
-        } else if (strcmp(key, "description") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->description, v, sizeof(cfg->description));
-        } else if (strcmp(key, "homepage") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->homepage, v, sizeof(cfg->homepage));
-        } else if (strcmp(key, "repository") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) safe_strcpy(cfg->repository, v, sizeof(cfg->repository));
-        } else if (strcmp(key, "files") == 0) {
-            if (val_node->type == YAML_MAPPING_NODE) {
-                yaml_node_pair_t* fp;
-                for (fp = val_node->data.mapping.pairs.start; fp < val_node->data.mapping.pairs.top; fp++) {
-                    yaml_node_t* fkey_node = yaml_document_get_node(&document, fp->key);
-                    yaml_node_t* fval_node = yaml_document_get_node(&document, fp->value);
-                    if (!fkey_node || fkey_node->type != YAML_SCALAR_NODE) continue;
-                    const char* fkey = (const char*)fkey_node->data.scalar.value;
-                    if (strcmp(fkey, "include") == 0)
-                        cfg->include_patterns = parse_sequence(&document, fval_node, &cfg->include_count);
-                    else if (strcmp(fkey, "libs") == 0)
-                        cfg->lib_patterns = parse_sequence(&document, fval_node, &cfg->lib_count);
-                    else if (strcmp(fkey, "manual") == 0)
-                        cfg->manual_patterns = parse_sequence(&document, fval_node, &cfg->manual_count);
-                    else if (strcmp(fkey, "exclude") == 0)
-                        cfg->exclude_patterns = parse_sequence(&document, fval_node, &cfg->exclude_count);
-                    else if (strcmp(fkey, "special") == 0)
-                        cfg->special_files = parse_sequence(&document, fval_node, &cfg->special_count);
-                }
-            }
-        } else if (strcmp(key, "default_dirs") == 0) {
-            if (val_node->type == YAML_MAPPING_NODE) {
-                yaml_node_pair_t* dp;
-                for (dp = val_node->data.mapping.pairs.start; dp < val_node->data.mapping.pairs.top; dp++) {
-                    yaml_node_t* dkey_node = yaml_document_get_node(&document, dp->key);
-                    yaml_node_t* dval_node = yaml_document_get_node(&document, dp->value);
-                    if (!dkey_node || dkey_node->type != YAML_SCALAR_NODE) continue;
-                    const char* dkey = (const char*)dkey_node->data.scalar.value;
-                    const char* dval = scalar_value(&document, dval_node);
-                    if (!dval) continue;
-                    if (strcmp(dkey, "libs") == 0)
-                        safe_strcpy(cfg->default_libs_dir, dval, sizeof(cfg->default_libs_dir));
-                    else if (strcmp(dkey, "include") == 0)
-                        safe_strcpy(cfg->default_include_dir, dval, sizeof(cfg->default_include_dir));
-                    else if (strcmp(dkey, "manual") == 0)
-                        safe_strcpy(cfg->default_manual_dir, dval, sizeof(cfg->default_manual_dir));
-                }
-            }
-        } else if (strcmp(key, "strict") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) cfg->strict = parse_bool(v);
-        } else if (strcmp(key, "flatten") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) cfg->flatten = parse_bool(v);
-        } else if (strcmp(key, "ignore_hidden") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) cfg->ignore_hidden = parse_bool(v);
-        } else if (strcmp(key, "follow_symlinks") == 0) {
-            const char* v = scalar_value(&document, val_node);
-            if (v) cfg->follow_symlinks = parse_bool(v);
+    for (i = 0; i < count; i++)
+    {
+        glob_t matches;
+
+        if (patterns[i] == NULL)
+            continue;
+
+        memset (&matches, 0, sizeof (matches));
+        if (glob (patterns[i], GLOB_NOSORT, NULL, &matches) == 0)
+            total += (int) matches.gl_pathc;
+        globfree (&matches);
+    }
+
+    return total;
+}
+
+/* 推导单个匹配文件的绝对安装路径。
+ * `default_dir` 之下的文件会去掉该前缀，
+ * 因此 `include/foo.h` 变成 `<prefix>/foo.h`。 */
+static char *
+BuildInstallPath (const char *source, const char *default_dir, const char *prefix)
+{
+    char installed[PATH_MAX];
+    size_t prefix_len = strlen (default_dir);
+
+    if (source[0] == '/')
+    {
+        SafeStrcpy (installed, source, sizeof (installed));
+    }
+    else
+    {
+        const char *relative = source;
+
+        if (strncmp (source, default_dir, prefix_len) == 0 && source[prefix_len] == '/')
+            relative = source + prefix_len + 1;
+
+        if (snprintf (installed, sizeof (installed), "%s/%s", prefix, relative) >=
+            (int) sizeof (installed))
+            return NULL;
+    }
+
+    return strdup (installed);
+}
+
+/* 展开 `patterns`，为每个匹配到的文件存一条安装路径。 */
+static int
+ExpandPatternsToInstallPaths (const char **patterns, int count, const char *default_dir,
+                              const char *prefix, char ***out, int *out_count)
+{
+    char **paths = NULL;
+    int total;
+    int index = 0;
+    int i;
+
+    *out = NULL;
+    *out_count = 0;
+
+    total = CountMatches (patterns, count);
+    if (total == 0)
+        return 0;
+
+    paths = calloc ((size_t) total, sizeof (char *));
+    if (paths == NULL)
+        return -1;
+
+    for (i = 0; i < count; i++)
+    {
+        glob_t matches;
+        size_t j;
+
+        if (patterns[i] == NULL)
+            continue;
+
+        memset (&matches, 0, sizeof (matches));
+        if (glob (patterns[i], GLOB_NOSORT, NULL, &matches) != 0)
+        {
+            globfree (&matches);
+            continue;
         }
+
+        for (j = 0; j < matches.gl_pathc; j++)
+        {
+            paths[index] = BuildInstallPath (matches.gl_pathv[j], default_dir, prefix);
+            if (paths[index] == NULL)
+            {
+                FreeStringArray (paths, index);
+                globfree (&matches);
+                return -1;
+            }
+            index++;
+        }
+        globfree (&matches);
     }
-    if (cfg->PocketName[0] == '\0' || cfg->version[0] == '\0') {
-        fprintf(stderr, "Missing required fields: PocketName and/or version\n");
-        FreeConfig(cfg);
-        cfg = NULL;
-    }
-    yaml_document_delete(&document);
-    yaml_parser_delete(&parser);
-    fclose(fh);
-    return cfg;
+
+    *out = paths;
+    *out_count = index;
+    return 0;
 }
 
-void FreeConfig(Config* config) {
-    if (!config) return;
-    free_str_array(config->authors, config->author_count);
-    free_str_array(config->include_patterns, config->include_count);
-    free_str_array(config->lib_patterns, config->lib_count);
-    free_str_array(config->manual_patterns, config->manual_count);
-    free_str_array(config->exclude_patterns, config->exclude_count);
-    free_str_array(config->special_files, config->special_count);
-    free(config);
-}
+// ---------------- 配置解析 ----------------
 
-char* ChangeStructToJson(const Config* cfg) {
-    if (!cfg) return NULL;
-    char** include_installed = NULL;
-    int include_installed_count = 0;
-    char** lib_installed = NULL;
-    int lib_installed_count = 0;
-    char** manual_installed = NULL;
-    int manual_installed_count = 0;
+bool
+IsSafePackageName (const char *name)
+{
+    const unsigned char *cursor;
 
-    #define EXPAND_AND_CONVERT(patterns, count, dest_array, dest_count, default_dir, sys_prefix) \
-        do { \
-            if (count > 0 && patterns) { \
-                int total_files = 0; \
-                for (int i = 0; i < count; i++) { \
-                    glob_t gbuf; \
-                    if (glob(patterns[i], GLOB_NOSORT, NULL, &gbuf) == 0) { \
-                        total_files += gbuf.gl_pathc; \
-                        globfree(&gbuf); \
-                    } \
-                } \
-                if (total_files > 0) { \
-                    dest_array = malloc(sizeof(char*) * total_files); \
-                    if (!dest_array) goto error; \
-                    int idx = 0; \
-                    for (int i = 0; i < count; i++) { \
-                        glob_t gbuf; \
-                        if (glob(patterns[i], GLOB_NOSORT, NULL, &gbuf) == 0) { \
-                            for (size_t j = 0; j < gbuf.gl_pathc; j++) { \
-                                const char* src = gbuf.gl_pathv[j]; \
-                                char installed[PATH_MAX]; \
-                                if (src[0] == '/') { \
-                                    strncpy(installed, src, sizeof(installed)-1); \
-                                    installed[sizeof(installed)-1] = '\0'; \
-                                } else if (strncmp(src, default_dir, strlen(default_dir)) == 0) { \
-                                    const char* rel = src + strlen(default_dir); \
-                                    if (*rel == '/') rel++; \
-                                    snprintf(installed, sizeof(installed), "%s/%s", sys_prefix, rel); \
-                                } else { \
-                                    snprintf(installed, sizeof(installed), "%s/%s", sys_prefix, src); \
-                                } \
-                                dest_array[idx] = strdup(installed); \
-                                if (!dest_array[idx]) { \
-                                    for (int k = 0; k < idx; k++) free(dest_array[k]); \
-                                    free(dest_array); \
-                                    dest_array = NULL; \
-                                    globfree(&gbuf); \
-                                    goto error; \
-                                } \
-                                idx++; \
-                            } \
-                            globfree(&gbuf); \
-                        } \
-                    } \
-                    dest_count = idx; \
-                } \
-            } \
-        } while (0)
+    if (name == NULL || name[0] == '\0')
+        return false;
+    if (name[0] == '.' || name[0] == '-')
+        return false;
 
-    EXPAND_AND_CONVERT(cfg->include_patterns, cfg->include_count,
-                       include_installed, include_installed_count,
-                       cfg->default_include_dir, "/usr/include/x86_64-linux-gnu");
-    EXPAND_AND_CONVERT(cfg->lib_patterns, cfg->lib_count,
-                       lib_installed, lib_installed_count,
-                       cfg->default_libs_dir, "/usr/lib/x86_64-linux-gnu");
-    EXPAND_AND_CONVERT(cfg->manual_patterns, cfg->manual_count,
-                       manual_installed, manual_installed_count,
-                       cfg->default_manual_dir, "/usr/share/cpkg/manual");
-    #undef EXPAND_AND_CONVERT
-
-    char* buf = NULL;
-    size_t size = 0;
-    FILE* f = open_memstream(&buf, &size);
-    if (!f) { fprintf(stderr, "open_memstream failed\n"); goto error; }
-
-    fprintf(f, "{\n");
-    fprintf(f, "  \"PocketName\": "); fwrite_json_string(f, cfg->PocketName); fprintf(f, ",\n");
-    fprintf(f, "  \"version\": "); fwrite_json_string(f, cfg->version); fprintf(f, ",\n");
-    fprintf(f, "  \"authors\": "); fwrite_json_array(f, cfg->authors, cfg->author_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"license\": "); fwrite_json_string(f, cfg->license); fprintf(f, ",\n");
-    fprintf(f, "  \"description\": "); fwrite_json_string(f, cfg->description); fprintf(f, ",\n");
-    fprintf(f, "  \"homepage\": "); fwrite_json_string(f, cfg->homepage); fprintf(f, ",\n");
-    fprintf(f, "  \"repository\": "); fwrite_json_string(f, cfg->repository); fprintf(f, ",\n");
-    fprintf(f, "  \"include_patterns\": "); fwrite_json_array(f, include_installed, include_installed_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"lib_patterns\": "); fwrite_json_array(f, lib_installed, lib_installed_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"manual_patterns\": "); fwrite_json_array(f, manual_installed, manual_installed_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"exclude_patterns\": "); fwrite_json_array(f, cfg->exclude_patterns, cfg->exclude_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"special_files\": "); fwrite_json_array(f, cfg->special_files, cfg->special_count, 2); fprintf(f, ",\n");
-    fprintf(f, "  \"default_libs_dir\": "); fwrite_json_string(f, cfg->default_libs_dir); fprintf(f, ",\n");
-    fprintf(f, "  \"default_include_dir\": "); fwrite_json_string(f, cfg->default_include_dir); fprintf(f, ",\n");
-    fprintf(f, "  \"default_manual_dir\": "); fwrite_json_string(f, cfg->default_manual_dir); fprintf(f, ",\n");
-    fprintf(f, "  \"strict\": %s,\n", cfg->strict ? "true" : "false");
-    fprintf(f, "  \"flatten\": %s,\n", cfg->flatten ? "true" : "false");
-    fprintf(f, "  \"ignore_hidden\": %s,\n", cfg->ignore_hidden ? "true" : "false");
-    fprintf(f, "  \"follow_symlinks\": %s\n", cfg->follow_symlinks ? "true" : "false");
-    fprintf(f, "}\n");
-    fclose(f);
-
-    if (include_installed) {
-        for (int i = 0; i < include_installed_count; i++) free(include_installed[i]);
-        free(include_installed);
+    for (cursor = (const unsigned char *) name; *cursor != '\0'; cursor++)
+    {
+        if (isalnum (*cursor) || *cursor == '.' || *cursor == '_' || *cursor == '+' ||
+            *cursor == '-')
+            continue;
+        return false;
     }
-    if (lib_installed) {
-        for (int i = 0; i < lib_installed_count; i++) free(lib_installed[i]);
-        free(lib_installed);
-    }
-    if (manual_installed) {
-        for (int i = 0; i < manual_installed_count; i++) free(manual_installed[i]);
-        free(manual_installed);
-    }
-    return buf;
 
-error:
-    if (include_installed) {
-        for (int i = 0; i < include_installed_count; i++) free(include_installed[i]);
-        free(include_installed);
-    }
-    if (lib_installed) {
-        for (int i = 0; i < lib_installed_count; i++) free(lib_installed[i]);
-        free(lib_installed);
-    }
-    if (manual_installed) {
-        for (int i = 0; i < manual_installed_count; i++) free(manual_installed[i]);
-        free(manual_installed);
-    }
-    return NULL;
-}
-
-/* ---------- 基础工具函数 ---------- */
-bool is_dir(const char* path) {
-    struct stat st;
-    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
-}
-
-bool get_file_size(const char* path, uint64_t* size) {
-    struct stat st;
-    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
-    *size = (uint64_t)st.st_size;
     return true;
 }
 
-static uint64_t dir_size_total = 0;
-static int nftw_size_cb(const char* fpath, const struct stat* sb, int typeflag, struct FTW* ftwbuf) {
-    (void)fpath; (void)ftwbuf;
-    if (typeflag == FTW_F) dir_size_total += (uint64_t)sb->st_size;
-    return 0;
-}
-bool get_directory_size(const char* path, uint64_t* total) {
-    if (!is_dir(path)) return false;
-    dir_size_total = 0;
-    if (nftw(path, nftw_size_cb, 20, FTW_PHYS) == 0) {
-        *total = dir_size_total;
-        return true;
-    }
-    return false;
-}
+Config *
+ReadConfig (const char *config_path)
+{
+    FILE *file = NULL;
+    Config *config = NULL;
+    yaml_parser_t parser;
+    yaml_document_t document;
+    yaml_node_t *root;
+    bool parser_ready = false;
+    bool document_ready = false;
 
-/* ---------- 压缩（libarchive） ---------- */
-typedef struct {
-    unsigned char* data;
-    size_t capacity;
-    size_t used;
-} mem_write_ctx;
-
-static ssize_t mem_write_callback(struct archive* a, void* client_data,
-                                  const void* buffer, size_t length) {
-    (void)a;
-    mem_write_ctx* ctx = (mem_write_ctx*)client_data;
-    if (ctx->used + length > ctx->capacity) {
-        size_t new_cap = ctx->capacity ? ctx->capacity * 2 : 4096;
-        while (new_cap < ctx->used + length) new_cap *= 2;
-        unsigned char* new_data = realloc(ctx->data, new_cap);
-        if (!new_data) return -1;
-        ctx->data = new_data;
-        ctx->capacity = new_cap;
-    }
-    memcpy(ctx->data + ctx->used, buffer, length);
-    ctx->used += length;
-    return (ssize_t)length;
-}
-static int mem_close_callback(struct archive* a, void* client_data) {
-    (void)a;
-    mem_write_ctx* ctx = (mem_write_ctx*)client_data;
-    if (ctx->used < ctx->capacity) {
-        unsigned char* new_data = realloc(ctx->data, ctx->used);
-        if (new_data) { ctx->data = new_data; ctx->capacity = ctx->used; }
-    }
-    return ARCHIVE_OK;
-}
-
-static int add_directory_to_archive(struct archive* a, const char* path, const char* base) {
-    DIR* dir = opendir(path);
-    if (!dir) { fprintf(stderr, "Failed to open %s: %s\n", path, strerror(errno)); return -1; }
-    struct dirent* entry;
-    char fullpath[PATH_MAX], entry_name[PATH_MAX];
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        snprintf(fullpath, sizeof(fullpath), "%s/%s", path, entry->d_name);
-        if (base) snprintf(entry_name, sizeof(entry_name), "%s/%s", base, entry->d_name);
-        else { strncpy(entry_name, entry->d_name, sizeof(entry_name)-1); entry_name[sizeof(entry_name)-1] = '\0'; }
-        struct stat st;
-        if (lstat(fullpath, &st) != 0) { fprintf(stderr, "Cannot stat %s\n", fullpath); continue; }
-        if (S_ISDIR(st.st_mode)) {
-            struct archive_entry* ae = archive_entry_new();
-            if (!ae) { closedir(dir); return -1; }
-            archive_entry_set_pathname(ae, entry_name);
-            archive_entry_set_mode(ae, S_IFDIR | 0755);
-            archive_entry_set_size(ae, 0);
-            if (archive_write_header(a, ae) != ARCHIVE_OK) {
-                fprintf(stderr, "Error writing dir header: %s\n", archive_error_string(a));
-                archive_entry_free(ae);
-                closedir(dir);
-                return -1;
-            }
-            archive_entry_free(ae);
-            if (add_directory_to_archive(a, fullpath, entry_name) != 0) { closedir(dir); return -1; }
-        } else if (S_ISREG(st.st_mode)) {
-            struct archive_entry* ae = archive_entry_new();
-            if (!ae) { closedir(dir); return -1; }
-            archive_entry_set_pathname(ae, entry_name);
-            archive_entry_set_mode(ae, st.st_mode);
-            archive_entry_set_size(ae, st.st_size);
-            archive_entry_set_mtime(ae, st.st_mtime, 0);
-            if (archive_write_header(a, ae) != ARCHIVE_OK) {
-                fprintf(stderr, "Error writing file header: %s\n", archive_error_string(a));
-                archive_entry_free(ae);
-                closedir(dir);
-                return -1;
-            }
-            archive_entry_free(ae);
-            FILE* f = fopen(fullpath, "rb");
-            if (!f) { fprintf(stderr, "Cannot open %s\n", fullpath); closedir(dir); return -1; }
-            char buffer[8192];
-            size_t nread;
-            while ((nread = fread(buffer, 1, sizeof(buffer), f)) > 0) {
-                if (archive_write_data(a, buffer, nread) != (ssize_t)nread) {
-                    fprintf(stderr, "Error writing data: %s\n", archive_error_string(a));
-                    fclose(f);
-                    closedir(dir);
-                    return -1;
-                }
-            }
-            fclose(f);
-        }
-    }
-    closedir(dir);
-    return 0;
-}
-
-unsigned char* GzipToMemory(const char* filePath, size_t* outSize) {
-    if (!filePath || !outSize) return NULL;
-    *outSize = 0;
-    struct stat st;
-    if (stat(filePath, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr, "Invalid file: %s\n", filePath);
-        return NULL;
-    }
-    struct archive* a = archive_write_new();
-    if (!a) { fprintf(stderr, "Failed to create archive writer\n"); return NULL; }
-    if (archive_write_add_filter_gzip(a) != ARCHIVE_OK) {
-        fprintf(stderr, "Failed to add gzip filter: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        return NULL;
-    }
-    archive_write_set_format_gnutar(a);
-    mem_write_ctx ctx = {.data = NULL, .capacity = 0, .used = 0};
-    if (archive_write_open(a, &ctx, NULL, mem_write_callback, mem_close_callback) != ARCHIVE_OK) {
-        fprintf(stderr, "Failed to open archive: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    struct archive_entry* ae = archive_entry_new();
-    if (!ae) {
-        fprintf(stderr, "Failed to create archive entry\n");
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    const char* base = strrchr(filePath, '/');
-    base = base ? base + 1 : filePath;
-    archive_entry_set_pathname(ae, base);
-    archive_entry_set_mode(ae, st.st_mode);
-    archive_entry_set_size(ae, st.st_size);
-    archive_entry_set_mtime(ae, st.st_mtime, 0);
-    if (archive_write_header(a, ae) != ARCHIVE_OK) {
-        fprintf(stderr, "Error writing header: %s\n", archive_error_string(a));
-        archive_entry_free(ae);
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    archive_entry_free(ae);
-    FILE* f = fopen(filePath, "rb");
-    if (!f) {
-        fprintf(stderr, "Cannot open %s: %s\n", filePath, strerror(errno));
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    char buf[8192];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-        if (archive_write_data(a, buf, n) != (ssize_t)n) {
-            fprintf(stderr, "Error writing data: %s\n", archive_error_string(a));
-            fclose(f);
-            archive_write_free(a);
-            free(ctx.data);
-            return NULL;
-        }
-    }
-    fclose(f);
-    if (archive_write_close(a) != ARCHIVE_OK) {
-        fprintf(stderr, "Error closing archive: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    archive_write_free(a);
-    *outSize = ctx.used;
-    return ctx.data;
-}
-
-unsigned char* GzipToMemoryDir(const char* libsPath, const char* includePath,
-                               const char* manualPath, size_t* outSize) {
-    if (!libsPath || !includePath || !outSize) return NULL;
-    *outSize = 0;
-    if (!is_dir(libsPath) || !is_dir(includePath)) {
-        fprintf(stderr, "One of the directories is invalid\n");
-        return NULL;
-    }
-    struct archive* a = archive_write_new();
-    if (!a) { fprintf(stderr, "Failed to create archive writer\n"); return NULL; }
-    if (archive_write_add_filter_gzip(a) != ARCHIVE_OK) {
-        fprintf(stderr, "Failed to add gzip filter: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        return NULL;
-    }
-    archive_write_set_format_gnutar(a);
-    mem_write_ctx ctx = {.data = NULL, .capacity = 0, .used = 0};
-    if (archive_write_open(a, &ctx, NULL, mem_write_callback, mem_close_callback) != ARCHIVE_OK) {
-        fprintf(stderr, "Failed to open archive: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    if (add_directory_to_archive(a, libsPath, "libs") != 0 ||
-        add_directory_to_archive(a, includePath, "include") != 0) {
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    if (manualPath && is_dir(manualPath)) {
-        if (add_directory_to_archive(a, manualPath, "manual") != 0) {
-            archive_write_free(a);
-            free(ctx.data);
-            return NULL;
-        }
-    }
-    if (archive_write_close(a) != ARCHIVE_OK) {
-        fprintf(stderr, "Error closing archive: %s\n", archive_error_string(a));
-        archive_write_free(a);
-        free(ctx.data);
-        return NULL;
-    }
-    archive_write_free(a);
-    *outSize = ctx.used;
-    return ctx.data;
-}
-
-/* ---------- SHA256 ---------- */
-int ComputeSha256(const unsigned char* data, size_t len, unsigned char* digest, unsigned int* digest_len) {
-    int ret = -1;
-    EVP_MD_CTX* ctx = NULL;
-    if (data == NULL && len != 0) { fprintf(stderr, "ComputeSha256: invalid input\n"); return -1; }
-    if (digest == NULL || digest_len == NULL) { fprintf(stderr, "ComputeSha256: null output\n"); return -1; }
-    ctx = EVP_MD_CTX_new();
-    if (!ctx) { fprintf(stderr, "EVP_MD_CTX_new failed\n"); goto cleanup; }
-    if (EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) != 1) { fprintf(stderr, "EVP_DigestInit_ex failed\n"); goto cleanup; }
-    if (EVP_DigestUpdate(ctx, data, len) != 1) { fprintf(stderr, "EVP_DigestUpdate failed\n"); goto cleanup; }
-    if (EVP_DigestFinal_ex(ctx, digest, digest_len) != 1) { fprintf(stderr, "EVP_DigestFinal_ex failed\n"); goto cleanup; }
-    ret = 0;
-cleanup:
-    if (ctx) EVP_MD_CTX_free(ctx);
-    return ret;
-}
-
-/* ---------- 锁和初始化 ---------- */
-void InitCpkg(void) {
-    struct stat st;
-    if (stat(WORK_DIR, &st) == 0) {
-        if (!S_ISDIR(st.st_mode)) {
-            fprintf(stderr, "Error: %s exists but is not a directory\n", WORK_DIR);
-            exit(EXIT_FAILURE);
-        }
-        return;
-    }
-    if (mkdir(WORK_DIR, 0755) != 0) {
-        fprintf(stderr, "Failed to create directory %s: %s\n", WORK_DIR, strerror(errno));
-        exit(EXIT_FAILURE);
-    }
-}
-
-void GetLock(void) {
-    if (!is_dir(WORK_DIR)) InitCpkg();
-    lock_fd = open(LOCKFILE_PATH, O_CREAT | O_RDWR, 0644);
-    if (lock_fd == -1) {
-        fprintf(stderr, "Failed to open/create lock file %s: %s\n", LOCKFILE_PATH, strerror(errno));
-        exit(EXIT_FAILURE);
-    }
-    struct flock fl;
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    fl.l_start = 0;
-    fl.l_len = 0;
-    while (fcntl(lock_fd, F_SETLKW, &fl) == -1) {
-        if (errno == EINTR) continue;
-        fprintf(stderr, "Failed to acquire lock: %s\n", strerror(errno));
-        close(lock_fd);
-        lock_fd = -1;
-        exit(EXIT_FAILURE);
-    }
-    if (ftruncate(lock_fd, 0) != 0) fprintf(stderr, "Warning: could not truncate lock file\n");
-    else {
-        char pid_buf[32];
-        int len = snprintf(pid_buf, sizeof(pid_buf), "%d\n", getpid());
-        if (len > 0 && write(lock_fd, pid_buf, len) != len)
-            fprintf(stderr, "Warning: could not write PID to lock file\n");
-    }
-    fsync(lock_fd);
-    printf("Lock acquired (PID: %d)\n", getpid());
-}
-
-void ReleaseLock(void) {
-    if (lock_fd != -1) {
-        struct flock fl;
-        fl.l_type = F_UNLCK;
-        fl.l_whence = SEEK_SET;
-        fl.l_start = 0;
-        fl.l_len = 0;
-        if (fcntl(lock_fd, F_SETLK, &fl) == -1)
-            fprintf(stderr, "Warning: failed to unlock %s: %s\n", LOCKFILE_PATH, strerror(errno));
-        close(lock_fd);
-        lock_fd = -1;
-        printf("Lock released\n");
-    }
-}
-
-/* ---------- 增量复制 ---------- */
-static int copy_file_incremental(const char* src, const char* dst) {
-    struct stat st_src, st_dst;
-    if (stat(src, &st_src) != 0) { fprintf(stderr, "Cannot stat src: %s\n", src); return -1; }
-    if (!S_ISREG(st_src.st_mode)) { fprintf(stderr, "Not a regular file: %s\n", src); return -1; }
-    if (stat(dst, &st_dst) == 0 && st_dst.st_mtime >= st_src.st_mtime && st_dst.st_size == st_src.st_size)
-        return 0;
-    char* dir = strdup(dst);
-    char* last_slash = strrchr(dir, '/');
-    if (last_slash) { *last_slash = '\0'; mkdir(dir, 0755); }
-    free(dir);
-    FILE* fsrc = fopen(src, "rb");
-    if (!fsrc) { perror("fopen src"); return -1; }
-    FILE* fdst = fopen(dst, "wb");
-    if (!fdst) { perror("fopen dst"); fclose(fsrc); return -1; }
-    char buffer[8192];
-    size_t n;
-    while ((n = fread(buffer, 1, sizeof(buffer), fsrc)) > 0) {
-        if (fwrite(buffer, 1, n, fdst) != n) { perror("fwrite"); fclose(fsrc); fclose(fdst); return -1; }
-    }
-    fclose(fsrc); fclose(fdst);
-    chmod(dst, st_src.st_mode & 0777);
-    return 0;
-}
-static int copy_dir_incremental(const char* src_dir, const char* dst_dir) {
-    DIR* dir = opendir(src_dir);
-    if (!dir) { perror("opendir src_dir"); return -1; }
-    if (mkdir(dst_dir, 0755) != 0 && errno != EEXIST) { perror("mkdir dst_dir"); closedir(dir); return -1; }
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        char src_path[PATH_MAX], dst_path[PATH_MAX];
-        snprintf(src_path, sizeof(src_path), "%s/%s", src_dir, entry->d_name);
-        snprintf(dst_path, sizeof(dst_path), "%s/%s", dst_dir, entry->d_name);
-        struct stat st;
-        if (lstat(src_path, &st) != 0) { fprintf(stderr, "Cannot stat %s\n", src_path); continue; }
-        if (S_ISDIR(st.st_mode)) copy_dir_incremental(src_path, dst_path);
-        else if (S_ISREG(st.st_mode)) copy_file_incremental(src_path, dst_path);
-    }
-    closedir(dir);
-    return 0;
-}
-int copy_path_incremental(const char* src, const char* dst_base) {
-    struct stat st;
-    if (stat(src, &st) != 0) { fprintf(stderr, "Cannot stat %s\n", src); return -1; }
-    const char* base = strrchr(src, '/');
-    base = base ? base + 1 : src;
-    char dst_path[PATH_MAX];
-    snprintf(dst_path, sizeof(dst_path), "%s/%s", dst_base, base);
-    if (S_ISDIR(st.st_mode)) return copy_dir_incremental(src, dst_path);
-    else if (S_ISREG(st.st_mode)) return copy_file_incremental(src, dst_path);
-    else { fprintf(stderr, "Unsupported file type: %s\n", src); return -1; }
-}
-
-/* ---------- 魔术字 ---------- */
-/* 注意：VerifyMagic 不再自行关闭流，由调用者统一关闭，避免双重 fclose */
-int VerifyMagic(FILE* stream) {
-    unsigned char magic[MAGIC_LEN];
-    if (fread(magic, 1, MAGIC_LEN, stream) != MAGIC_LEN ||
-        memcmp(magic, MAGIC, MAGIC_LEN) != 0) {
-        return InvalidMagicError;
-    }
-    return Successful;
-}
-
-/* ---------- 解压 ---------- */
-unsigned char* DecompressGzipToMemory(const unsigned char* compressed_data,
-                                      size_t compressed_len,
-                                      size_t* out_len) {
-    if (!compressed_data || compressed_len == 0 || !out_len) return NULL;
-    *out_len = 0;
-
-    struct archive* a = archive_read_new();
-    if (!a) return NULL;
-
-    archive_read_support_filter_gzip(a);
-    archive_read_support_format_tar(a);
-    archive_read_support_format_raw(a);
-
-    if (archive_read_open_memory(a, compressed_data, compressed_len) != ARCHIVE_OK) {
-        archive_read_free(a);
+    file = fopen (config_path, "rb");
+    if (file == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot open %s: %s\n", config_path, strerror (errno));
         return NULL;
     }
 
-    struct archive_entry* entry;
-    int r = archive_read_next_header(a, &entry);
-    if (r != ARCHIVE_OK) {
-        archive_read_close(a);
-        archive_read_free(a);
-        return NULL;
+    config = calloc (1, sizeof (Config));
+    if (config == NULL)
+        goto fail;
+
+    SafeStrcpy (config->default_libs_dir, "libs", sizeof (config->default_libs_dir));
+    SafeStrcpy (config->default_include_dir, "include", sizeof (config->default_include_dir));
+    SafeStrcpy (config->default_manual_dir, "manual", sizeof (config->default_manual_dir));
+    config->ignore_hidden = true;
+
+    if (!yaml_parser_initialize (&parser))
+        goto fail;
+    parser_ready = true;
+    yaml_parser_set_input_file (&parser, file);
+
+    if (!yaml_parser_load (&parser, &document))
+    {
+        fprintf (stderr, "cpkg: cannot parse %s: %s\n", config_path,
+                 parser.problem != NULL ? parser.problem : "invalid YAML");
+        goto fail;
+    }
+    document_ready = true;
+
+    root = yaml_document_get_root_node (&document);
+    if (root == NULL || root->type != YAML_MAPPING_NODE)
+    {
+        fprintf (stderr, "cpkg: %s must contain a YAML mapping at the top level.\n", config_path);
+        goto fail;
     }
 
-    unsigned char* out_buf = NULL;
-    size_t total_len = 0, cap = 0;
-    const void* buff;
-    size_t size;
-    int64_t offset;
+    ReadMappingFields (&document, root, config);
 
-    while ((r = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
-        if (total_len + size > cap) {
-            size_t new_cap = total_len + size + 4096;
-            unsigned char* new_buf = realloc(out_buf, new_cap);
-            if (!new_buf) {
-                free(out_buf);
-                archive_read_close(a);
-                archive_read_free(a);
-                return NULL;
-            }
-            out_buf = new_buf;
-            cap = new_cap;
-        }
-        memcpy(out_buf + total_len, buff, size);
-        total_len += size;
+    if (config->pocket_name[0] == '\0' || config->version[0] == '\0')
+    {
+        fprintf (stderr, "cpkg: missing required field: PocketName and version are mandatory.\n");
+        goto fail;
+    }
+    if (!IsSafePackageName (config->pocket_name))
+    {
+        fprintf (stderr, "cpkg: invalid PocketName '%s'.\n", config->pocket_name);
+        goto fail;
     }
 
-    if (r != ARCHIVE_EOF) {
-        free(out_buf);
-        archive_read_close(a);
-        archive_read_free(a);
-        return NULL;
-    }
+    yaml_document_delete (&document);
+    yaml_parser_delete (&parser);
+    fclose (file);
+    return config;
 
-    archive_read_close(a);
-    archive_read_free(a);
-
-    if (total_len > 0) {
-        unsigned char* new_buf = realloc(out_buf, total_len);
-        if (new_buf) out_buf = new_buf;
-    } else {
-        free(out_buf);
-        out_buf = NULL;
-    }
-    *out_len = total_len;
-    return out_buf;
-}
-
-int DecompressPocketToDir(const unsigned char* pocket_gzip,
-                          size_t pocket_len,
-                          const char* dest_dir) {
-    if (!pocket_gzip || pocket_len == 0 || !dest_dir) return -1;
-    if (mkdir(dest_dir, 0755) != 0 && errno != EEXIST) {
-        perror("mkdir dest_dir");
-        return -1;
-    }
-    struct archive* a = archive_read_new();
-    if (!a) return -1;
-    archive_read_support_filter_gzip(a);
-    archive_read_support_format_tar(a);
-    if (archive_read_open_memory(a, pocket_gzip, pocket_len) != ARCHIVE_OK) {
-        archive_read_free(a);
-        return -1;
-    }
-    struct archive_entry* entry;
-    int r;
-    while ((r = archive_read_next_header(a, &entry)) == ARCHIVE_OK) {
-        const char* pathname = archive_entry_pathname(entry);
-        if (!pathname) continue;
-
-        /* 安全检查：拒绝绝对路径和包含 .. 的路径，防止路径穿越 */
-        if (pathname[0] == '/' ||
-            strstr(pathname, "../") != NULL ||
-            strcmp(pathname, "..") == 0) {
-            fprintf(stderr, "Refusing unsafe path in archive: %s\n", pathname);
-            archive_read_close(a);
-            archive_read_free(a);
-            return -1;
-        }
-
-        char dest_path[PATH_MAX];
-        snprintf(dest_path, sizeof(dest_path), "%s/%s", dest_dir, pathname);
-
-        if (archive_entry_filetype(entry) == AE_IFDIR) {
-            if (mkdir(dest_path, 0755) != 0 && errno != EEXIST) {
-                fprintf(stderr, "Failed to create dir %s: %s\n", dest_path, strerror(errno));
-                archive_read_close(a);
-                archive_read_free(a);
-                return -1;
-            }
-            continue;
-        }
-        if (archive_entry_filetype(entry) == AE_IFREG) {
-            char* dir = strdup(dest_path);
-            char* last_slash = strrchr(dir, '/');
-            if (last_slash) { *last_slash = '\0'; mkdir(dir, 0755); }
-            free(dir);
-            FILE* f = fopen(dest_path, "wb");
-            if (!f) {
-                fprintf(stderr, "Failed to open %s: %s\n", dest_path, strerror(errno));
-                archive_read_close(a);
-                archive_read_free(a);
-                return -1;
-            }
-            const void* buff;
-            size_t size;
-            int64_t offset;
-            while ((r = archive_read_data_block(a, &buff, &size, &offset)) == ARCHIVE_OK) {
-                if (fwrite(buff, 1, size, f) != size) {
-                    fprintf(stderr, "Write error to %s\n", dest_path);
-                    fclose(f);
-                    archive_read_close(a);
-                    archive_read_free(a);
-                    return -1;
-                }
-            }
-            fclose(f);
-            if (r != ARCHIVE_EOF) {
-                fprintf(stderr, "Error reading data for %s\n", dest_path);
-                archive_read_close(a);
-                archive_read_free(a);
-                return -1;
-            }
-            mode_t mode = archive_entry_mode(entry) & 0777;
-            chmod(dest_path, mode);
-        }
-    }
-    if (r != ARCHIVE_EOF) {
-        fprintf(stderr, "Error reading archive header\n");
-        archive_read_close(a);
-        archive_read_free(a);
-        return -1;
-    }
-    archive_read_close(a);
-    archive_read_free(a);
-    return 0;
-}
-
-/* ---------- JSON 解析 ---------- */
-Config* ParseConfigFromJson(const char* json_str) {
-    if (!json_str) return NULL;
-    cJSON* root = cJSON_Parse(json_str);
-    if (!root) {
-        fprintf(stderr, "Failed to parse JSON: %s\n", cJSON_GetErrorPtr());
-        return NULL;
-    }
-    Config* cfg = calloc(1, sizeof(Config));
-    if (!cfg) { cJSON_Delete(root); return NULL; }
-    cJSON* item = NULL;
-    #define GET_STRING(field, json_key) \
-        item = cJSON_GetObjectItem(root, json_key); \
-        if (cJSON_IsString(item)) safe_strcpy(cfg->field, item->valuestring, sizeof(cfg->field));
-    GET_STRING(PocketName, "PocketName");
-    GET_STRING(version, "version");
-    GET_STRING(license, "license");
-    GET_STRING(description, "description");
-    GET_STRING(homepage, "homepage");
-    GET_STRING(repository, "repository");
-    GET_STRING(default_libs_dir, "default_libs_dir");
-    GET_STRING(default_include_dir, "default_include_dir");
-    GET_STRING(default_manual_dir, "default_manual_dir");
-    item = cJSON_GetObjectItem(root, "strict");
-    if (cJSON_IsBool(item)) cfg->strict = item->valueint != 0;
-    item = cJSON_GetObjectItem(root, "flatten");
-    if (cJSON_IsBool(item)) cfg->flatten = item->valueint != 0;
-    item = cJSON_GetObjectItem(root, "ignore_hidden");
-    if (cJSON_IsBool(item)) cfg->ignore_hidden = item->valueint != 0;
-    item = cJSON_GetObjectItem(root, "follow_symlinks");
-    if (cJSON_IsBool(item)) cfg->follow_symlinks = item->valueint != 0;
-    #define PARSE_ARRAY(dest_count, dest_array, json_key) \
-        item = cJSON_GetObjectItem(root, json_key); \
-        if (cJSON_IsArray(item)) { \
-            int count = cJSON_GetArraySize(item); \
-            if (count > 0) { \
-                cfg->dest_array = malloc(sizeof(char*) * count); \
-                if (!cfg->dest_array) goto error; \
-                for (int i = 0; i < count; i++) { \
-                    cJSON* elem = cJSON_GetArrayItem(item, i); \
-                    if (cJSON_IsString(elem)) { \
-                        cfg->dest_array[i] = strdup(elem->valuestring); \
-                        if (!cfg->dest_array[i]) { \
-                            for (int j = 0; j < i; j++) free(cfg->dest_array[j]); \
-                            free(cfg->dest_array); \
-                            cfg->dest_array = NULL; \
-                            goto error; \
-                        } \
-                    } else { cfg->dest_array[i] = strdup(""); } \
-                } \
-                cfg->dest_count = count; \
-            } \
-        }
-    PARSE_ARRAY(author_count, authors, "authors");
-    PARSE_ARRAY(include_count, include_patterns, "include_patterns");
-    PARSE_ARRAY(lib_count, lib_patterns, "lib_patterns");
-    PARSE_ARRAY(manual_count, manual_patterns, "manual_patterns");
-    PARSE_ARRAY(exclude_count, exclude_patterns, "exclude_patterns");
-    PARSE_ARRAY(special_count, special_files, "special_files");
-    cJSON_Delete(root);
-    return cfg;
-error:
-    cJSON_Delete(root);
-    FreeConfig(cfg);
+fail:
+    if (document_ready)
+        yaml_document_delete (&document);
+    if (parser_ready)
+        yaml_parser_delete (&parser);
+    fclose (file);
+    FreeConfig (config);
     return NULL;
 }
 
-bool VerifyHash(const unsigned char* expected_hash, const unsigned char* data, size_t data_len) {
-    unsigned char computed_hash[32];
-    unsigned int hash_len = 0;
-    if (ComputeSha256(data, data_len, computed_hash, &hash_len) != 0 || hash_len != 32) return false;
-    return memcmp(expected_hash, computed_hash, 32) == 0;
+void
+FreeConfig (Config *config)
+{
+    if (config == NULL)
+        return;
+
+    FreeStringArray (config->authors, config->author_count);
+    FreeStringArray (config->include_patterns, config->include_count);
+    FreeStringArray (config->lib_patterns, config->lib_count);
+    FreeStringArray (config->manual_patterns, config->manual_count);
+    FreeStringArray (config->exclude_patterns, config->exclude_count);
+    FreeStringArray (config->special_files, config->special_count);
+    free (config);
 }
 
-/* ---------- 安装辅助函数 ---------- */
-int copy_file_simple(const char *src, const char *dst) {
-    FILE *fsrc = fopen(src, "rb");
-    if (!fsrc) return -1;
-    FILE *fdst = fopen(dst, "wb");
-    if (!fdst) { fclose(fsrc); return -1; }
-    char buf[CHUNK_SIZE];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), fsrc)) > 0) {
-        if (fwrite(buf, 1, n, fdst) != n) { fclose(fsrc); fclose(fdst); return -1; }
+/* 输出内嵌 JSON 配置中的元数据成员。 */
+static void
+WriteJsonMetadata (FILE *stream, const Config *cfg)
+{
+    fputs ("{\n  \"PocketName\": ", stream);
+    fprint_json_string (stream, cfg->pocket_name);
+    fputs (",\n  \"version\": ", stream);
+    fprint_json_string (stream, cfg->version);
+    fputs (",\n  \"authors\": ", stream);
+    FprintJsonArray (stream, cfg->authors, cfg->author_count);
+    fputs (",\n  \"license\": ", stream);
+    fprint_json_string (stream, cfg->license);
+    fputs (",\n  \"description\": ", stream);
+    fprint_json_string (stream, cfg->description);
+    fputs (",\n  \"homepage\": ", stream);
+    fprint_json_string (stream, cfg->homepage);
+    fputs (",\n  \"repository\": ", stream);
+    fprint_json_string (stream, cfg->repository);
+}
+
+/* 输出安装路径数组以及其余选项。 */
+static void
+WriteJsonPaths (FILE *stream, const Config *cfg, char **include, int include_count, char **libs,
+                int lib_count, char **manual, int manual_count)
+{
+    fputs (",\n  \"include_patterns\": ", stream);
+    FprintJsonArray (stream, include, include_count);
+    fputs (",\n  \"lib_patterns\": ", stream);
+    FprintJsonArray (stream, libs, lib_count);
+    fputs (",\n  \"manual_patterns\": ", stream);
+    FprintJsonArray (stream, manual, manual_count);
+    fputs (",\n  \"exclude_patterns\": ", stream);
+    FprintJsonArray (stream, cfg->exclude_patterns, cfg->exclude_count);
+    fputs (",\n  \"special_files\": ", stream);
+    FprintJsonArray (stream, cfg->special_files, cfg->special_count);
+    fputs (",\n  \"default_libs_dir\": ", stream);
+    fprint_json_string (stream, cfg->default_libs_dir);
+    fputs (",\n  \"default_include_dir\": ", stream);
+    fprint_json_string (stream, cfg->default_include_dir);
+    fputs (",\n  \"default_manual_dir\": ", stream);
+    fprint_json_string (stream, cfg->default_manual_dir);
+    fprintf (stream, ",\n  \"strict\": %s", cfg->strict ? "true" : "false");
+    fprintf (stream, ",\n  \"flatten\": %s", cfg->flatten ? "true" : "false");
+    fprintf (stream, ",\n  \"ignore_hidden\": %s", cfg->ignore_hidden ? "true" : "false");
+    fprintf (stream, ",\n  \"follow_symlinks\": %s\n}\n", cfg->follow_symlinks ? "true" : "false");
+}
+
+char *
+ChangeStructToJson (const Config *cfg)
+{
+    char **include_paths = NULL;
+    char **lib_paths = NULL;
+    char **manual_paths = NULL;
+    char *buffer = NULL;
+    size_t size = 0;
+    FILE *stream = NULL;
+    int include_count = 0;
+    int lib_count = 0;
+    int manual_count = 0;
+
+    if (cfg == NULL)
+        return NULL;
+
+    if (ExpandPatternsToInstallPaths ((const char **) cfg->include_patterns, cfg->include_count,
+                                      cfg->default_include_dir, "/usr/include/x86_64-linux-gnu",
+                                      &include_paths, &include_count) != 0)
+        goto fail;
+    if (ExpandPatternsToInstallPaths ((const char **) cfg->lib_patterns, cfg->lib_count,
+                                      cfg->default_libs_dir, "/usr/lib/x86_64-linux-gnu",
+                                      &lib_paths, &lib_count) != 0)
+        goto fail;
+    if (ExpandPatternsToInstallPaths ((const char **) cfg->manual_patterns, cfg->manual_count,
+                                      cfg->default_manual_dir, "/usr/share/cpkg/manual",
+                                      &manual_paths, &manual_count) != 0)
+        goto fail;
+
+    stream = open_memstream (&buffer, &size);
+    if (stream == NULL)
+        goto fail;
+
+    WriteJsonMetadata (stream, cfg);
+    WriteJsonPaths (stream, cfg, include_paths, include_count, lib_paths, lib_count, manual_paths,
+                    manual_count);
+
+    if (fclose (stream) != 0)
+    {
+        stream = NULL;
+        goto fail;
     }
-    fclose(fsrc); fclose(fdst);
+
+    FreeStringArray (include_paths, include_count);
+    FreeStringArray (lib_paths, lib_count);
+    FreeStringArray (manual_paths, manual_count);
+    return buffer;
+
+fail:
+    if (stream != NULL)
+        fclose (stream);
+    free (buffer);
+    FreeStringArray (include_paths, include_count);
+    FreeStringArray (lib_paths, lib_count);
+    FreeStringArray (manual_paths, manual_count);
+    return NULL;
+}
+
+// ---------------- 基础工具 ----------------
+
+bool
+is_dir (const char *path)
+{
     struct stat st;
-    if (stat(src, &st) == 0) chmod(dst, st.st_mode & 0777);
+
+    return path != NULL && stat (path, &st) == 0 && S_ISDIR (st.st_mode);
+}
+
+bool
+get_file_size (const char *path, uint64_t *size)
+{
+    struct stat st;
+
+    if (path == NULL || size == NULL)
+        return false;
+    if (lstat (path, &st) != 0 || !S_ISREG (st.st_mode))
+        return false;
+
+    *size = (uint64_t) st.st_size;
+    return true;
+}
+
+static int
+NftwSizeCallback (const char *path, const struct stat *sb, int typeflag, struct FTW *ftw)
+{
+    (void) path;
+    (void) ftw;
+
+    if (typeflag == FTW_F)
+        g_dir_size_total += (uint64_t) sb->st_size;
+
     return 0;
 }
 
-int remove_directory(const char *path) {
-    DIR *dir = opendir(path);
-    if (!dir) return -1;
-    struct dirent *entry;
-    char fullpath[PATH_MAX];
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
-        snprintf(fullpath, sizeof(fullpath), "%s/%s", path, entry->d_name);
-        struct stat st;
-        if (lstat(fullpath, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) remove_directory(fullpath);
-            else unlink(fullpath);
-        }
-    }
-    closedir(dir);
-    return rmdir(path);
+bool
+get_directory_size (const char *path, uint64_t *total)
+{
+    if (path == NULL || total == NULL || !is_dir (path))
+        return false;
+
+    g_dir_size_total = 0;
+    if (nftw (path, NftwSizeCallback, 20, FTW_PHYS) != 0)
+        return false;
+
+    *total = g_dir_size_total;
+    return true;
 }
 
-void install_list_init(InstallList *list) {
-    if (!list) return;
+// ---------------- 压缩 ----------------
+
+typedef struct
+{
+    unsigned char *data;
+    size_t capacity;
+    size_t used;
+} MemWriter;
+
+static ssize_t
+MemWriterCallback (struct archive *archive, void *client_data, const void *buffer, size_t length)
+{
+    MemWriter *writer = client_data;
+    unsigned char *grown;
+    size_t capacity;
+
+    (void) archive;
+
+    if (writer->used + length <= writer->capacity)
+    {
+        memcpy (writer->data + writer->used, buffer, length);
+        writer->used += length;
+        return (ssize_t) length;
+    }
+
+    capacity = writer->capacity != 0 ? writer->capacity : 4096;
+    while (capacity < writer->used + length)
+        capacity *= 2;
+
+    grown = realloc (writer->data, capacity);
+    if (grown == NULL)
+        return -1;
+
+    writer->data = grown;
+    writer->capacity = capacity;
+    memcpy (writer->data + writer->used, buffer, length);
+    writer->used += length;
+
+    return (ssize_t) length;
+}
+
+static int
+MemCloseCallback (struct archive *archive, void *client_data)
+{
+    MemWriter *writer = client_data;
+    unsigned char *shrunk;
+
+    (void) archive;
+
+    if (writer->used >= writer->capacity)
+        return ARCHIVE_OK;
+
+    shrunk = realloc (writer->data, writer->used);
+    if (shrunk != NULL)
+    {
+        writer->data = shrunk;
+        writer->capacity = writer->used;
+    }
+
+    return ARCHIVE_OK;
+}
+
+/* 创建以内存为后端的 gzip/tar 写入器。 */
+static struct archive *
+CreateMemoryGzipWriter (MemWriter *writer)
+{
+    struct archive *archive = archive_write_new ();
+
+    memset (writer, 0, sizeof (*writer));
+    if (archive == NULL)
+        return NULL;
+
+    if (archive_write_add_filter_gzip (archive) != ARCHIVE_OK ||
+        archive_write_set_format_gnutar (archive) != ARCHIVE_OK ||
+        archive_write_open (archive, writer, NULL, MemWriterCallback, MemCloseCallback) !=
+            ARCHIVE_OK)
+    {
+        fprintf (stderr, "cpkg: cannot initialise the archive writer: %s\n",
+                 archive_error_string (archive));
+        archive_write_free (archive);
+        return NULL;
+    }
+
+    return archive;
+}
+
+/* 把一个普通文件以 `entry_name` 为名追加进 `archive`。 */
+static int
+AddFileToArchive (struct archive *archive, const char *source, const char *entry_name,
+                  const struct stat *st)
+{
+    struct archive_entry *entry = NULL;
+    FILE *file = NULL;
+    char buffer[CHUNK_SIZE];
+    size_t read_bytes;
+    int result = -1;
+
+    entry = archive_entry_new ();
+    if (entry == NULL)
+        return -1;
+
+    archive_entry_set_pathname (entry, entry_name);
+    archive_entry_set_mode (entry, st->st_mode);
+    archive_entry_set_size (entry, st->st_size);
+    archive_entry_set_mtime (entry, st->st_mtime, 0);
+
+    if (archive_write_header (archive, entry) != ARCHIVE_OK)
+    {
+        fprintf (stderr, "cpkg: cannot write archive header for %s: %s\n", entry_name,
+                 archive_error_string (archive));
+        goto out;
+    }
+
+    file = fopen (source, "rb");
+    if (file == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot open %s: %s\n", source, strerror (errno));
+        goto out;
+    }
+
+    while ((read_bytes = fread (buffer, 1, sizeof (buffer), file)) > 0)
+    {
+        if (archive_write_data (archive, buffer, read_bytes) != (ssize_t) read_bytes)
+        {
+            fprintf (stderr, "cpkg: cannot write %s: %s\n", entry_name,
+                     archive_error_string (archive));
+            goto out;
+        }
+    }
+    result = 0;
+
+out:
+    if (file != NULL)
+        fclose (file);
+    archive_entry_free (entry);
+    return result;
+}
+
+/* 向 `archive` 追加一个目录条目（只写头部）。 */
+static int
+AddDirectoryEntry (struct archive *archive, const char *entry_name)
+{
+    struct archive_entry *entry = archive_entry_new ();
+    int result = 0;
+
+    if (entry == NULL)
+        return -1;
+
+    archive_entry_set_pathname (entry, entry_name);
+    archive_entry_set_mode (entry, S_IFDIR | 0755);
+    archive_entry_set_size (entry, 0);
+
+    if (archive_write_header (archive, entry) != ARCHIVE_OK)
+    {
+        fprintf (stderr, "cpkg: cannot write directory header %s: %s\n", entry_name,
+                 archive_error_string (archive));
+        result = -1;
+    }
+
+    archive_entry_free (entry);
+    return result;
+}
+
+/* 构造 `name` 在归档内的名称，相对于 `base`（`base` 可为 NULL）。 */
+static int
+BuildEntryName (char *out, size_t out_size, const char *base, const char *name)
+{
+    if (base == NULL)
+    {
+        SafeStrcpy (out, name, out_size);
+        return 0;
+    }
+
+    if (snprintf (out, out_size, "%s/%s", base, name) >= (int) out_size)
+        return -1;
+
+    return 0;
+}
+
+/* 把 `path` 下的整棵目录树追加进 `archive`，条目名挂在 `base` 之下。 */
+static int
+AddDirectoryToArchive (struct archive *archive, const char *path, const char *base)
+{
+    DIR *directory = NULL;
+    struct dirent *entry = NULL;
+    int result = -1;
+
+    directory = opendir (path);
+    if (directory == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot open %s: %s\n", path, strerror (errno));
+        return -1;
+    }
+
+    while ((entry = readdir (directory)) != NULL)
+    {
+        char full_path[PATH_MAX];
+        char entry_name[PATH_MAX];
+        struct stat st;
+
+        if (strcmp (entry->d_name, ".") == 0 || strcmp (entry->d_name, "..") == 0)
+            continue;
+
+        if (snprintf (full_path, sizeof (full_path), "%s/%s", path, entry->d_name) >=
+                (int) sizeof (full_path) ||
+            BuildEntryName (entry_name, sizeof (entry_name), base, entry->d_name) != 0)
+        {
+            fprintf (stderr, "cpkg: path too long below %s\n", path);
+            goto out;
+        }
+
+        if (lstat (full_path, &st) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot stat %s: %s\n", full_path, strerror (errno));
+            goto out;
+        }
+
+        if (S_ISDIR (st.st_mode))
+        {
+            if (AddDirectoryEntry (archive, entry_name) != 0)
+                goto out;
+            if (AddDirectoryToArchive (archive, full_path, entry_name) != 0)
+                goto out;
+        }
+        else if (S_ISREG (st.st_mode))
+        {
+            if (AddFileToArchive (archive, full_path, entry_name, &st) != 0)
+                goto out;
+        }
+    }
+    result = 0;
+
+out:
+    closedir (directory);
+    return result;
+}
+
+unsigned char *
+GzipToMemory (const char *file_path, size_t *out_size)
+{
+    struct archive *archive = NULL;
+    struct stat st;
+    MemWriter writer;
+    const char *base = NULL;
+    int result;
+
+    if (file_path == NULL || out_size == NULL)
+        return NULL;
+    *out_size = 0;
+
+    if (stat (file_path, &st) != 0 || !S_ISREG (st.st_mode))
+    {
+        fprintf (stderr, "cpkg: not a regular file: %s\n", file_path);
+        return NULL;
+    }
+
+    archive = CreateMemoryGzipWriter (&writer);
+    if (archive == NULL)
+        return NULL;
+
+    base = strrchr (file_path, '/');
+    base = base != NULL ? base + 1 : file_path;
+
+    result = AddFileToArchive (archive, file_path, base, &st);
+    if (result == 0 && archive_write_close (archive) != ARCHIVE_OK)
+        result = -1;
+    archive_write_free (archive);
+
+    if (result != 0)
+    {
+        free (writer.data);
+        return NULL;
+    }
+
+    *out_size = writer.used;
+    return writer.data;
+}
+
+unsigned char *
+GzipToMemoryDir (const char *libs_path, const char *include_path, const char *manual_path,
+                 size_t *out_size)
+{
+    struct archive *archive = NULL;
+    MemWriter writer;
+    int result = 0;
+
+    if (libs_path == NULL || include_path == NULL || out_size == NULL)
+        return NULL;
+    *out_size = 0;
+
+    if (!is_dir (libs_path) || !is_dir (include_path))
+    {
+        fprintf (stderr, "cpkg: libs and include must be directories.\n");
+        return NULL;
+    }
+
+    archive = CreateMemoryGzipWriter (&writer);
+    if (archive == NULL)
+        return NULL;
+
+    if (AddDirectoryToArchive (archive, libs_path, "libs") != 0 ||
+        AddDirectoryToArchive (archive, include_path, "include") != 0)
+        result = -1;
+    if (result == 0 && manual_path != NULL && is_dir (manual_path) &&
+        AddDirectoryToArchive (archive, manual_path, "manual") != 0)
+        result = -1;
+
+    if (result == 0 && archive_write_close (archive) != ARCHIVE_OK)
+    {
+        fprintf (stderr, "cpkg: cannot finalise the archive: %s\n", archive_error_string (archive));
+        result = -1;
+    }
+    archive_write_free (archive);
+
+    if (result != 0)
+    {
+        free (writer.data);
+        return NULL;
+    }
+
+    *out_size = writer.used;
+    return writer.data;
+}
+
+// ---------------- SHA-256 ----------------
+
+int
+ComputeSha256 (const unsigned char *data, size_t len, unsigned char *digest,
+               unsigned int *digest_len)
+{
+    EVP_MD_CTX *context = NULL;
+    int result = -1;
+
+    if ((data == NULL && len != 0) || digest == NULL || digest_len == NULL)
+        return -1;
+
+    context = EVP_MD_CTX_new ();
+    if (context == NULL)
+        goto out;
+    if (EVP_DigestInit_ex (context, EVP_sha256 (), NULL) != 1)
+        goto out;
+    if (EVP_DigestUpdate (context, data, len) != 1)
+        goto out;
+    if (EVP_DigestFinal_ex (context, digest, digest_len) != 1)
+        goto out;
+
+    result = 0;
+
+out:
+    if (context != NULL)
+        EVP_MD_CTX_free (context);
+    return result;
+}
+
+bool
+VerifyHash (const unsigned char *expected_hash, const unsigned char *data, size_t data_len)
+{
+    unsigned char computed[SHA256_LEN];
+    unsigned int len = 0;
+
+    if (expected_hash == NULL)
+        return false;
+    if (ComputeSha256 (data, data_len, computed, &len) != 0 || len != SHA256_LEN)
+        return false;
+
+    return memcmp (expected_hash, computed, SHA256_LEN) == 0;
+}
+
+/* 故意不关闭 `stream`：句柄由调用者负责关闭。 */
+int
+VerifyMagic (FILE *stream)
+{
+    unsigned char magic[MAGIC_LEN];
+
+    if (stream == NULL || fread (magic, 1, MAGIC_LEN, stream) != MAGIC_LEN)
+        return InvalidMagicError;
+    if (memcmp (magic, MAGIC, MAGIC_LEN) != 0)
+        return InvalidMagicError;
+
+    return Successful;
+}
+
+// ---------------- 锁与初始化 ----------------
+
+void
+InitCpkg (void)
+{
+    struct stat st;
+
+    if (stat (WORK_DIR, &st) == 0)
+    {
+        if (!S_ISDIR (st.st_mode))
+            fprintf (stderr, "cpkg: %s exists but is not a directory.\n", WORK_DIR);
+        return;
+    }
+
+    if (mkdir (WORK_DIR, 0755) != 0 && errno != EEXIST)
+        fprintf (stderr, "cpkg: cannot create %s: %s\n", WORK_DIR, strerror (errno));
+}
+
+/* 在已持有的锁文件里记录当前 PID，仅用于排查信息。 */
+static void
+WritePidToLock (void)
+{
+    char pid[32];
+    int len;
+
+    if (ftruncate (g_lock_fd, 0) != 0)
+        return;
+
+    len = snprintf (pid, sizeof (pid), "%d\n", (int) getpid ());
+    if (len > 0 && write (g_lock_fd, pid, (size_t) len) != len)
+        fprintf (stderr, "cpkg: warning: cannot record the PID in %s\n", LOCKFILE_PATH);
+}
+
+void
+GetLock (void)
+{
+    struct flock lock_request;
+
+    if (!is_dir (WORK_DIR))
+        InitCpkg ();
+
+    g_lock_fd = open (LOCKFILE_PATH, O_CREAT | O_RDWR, 0644);
+    if (g_lock_fd == -1)
+    {
+        fprintf (stderr, "cpkg: cannot open the lock file %s: %s\n", LOCKFILE_PATH,
+                 strerror (errno));
+        return;
+    }
+
+    memset (&lock_request, 0, sizeof (lock_request));
+    lock_request.l_type = F_WRLCK;
+    lock_request.l_whence = SEEK_SET;
+
+    while (fcntl (g_lock_fd, F_SETLKW, &lock_request) == -1)
+    {
+        if (errno == EINTR)
+            continue;
+
+        fprintf (stderr, "cpkg: cannot acquire the package lock: %s\n", strerror (errno));
+        close (g_lock_fd);
+        g_lock_fd = -1;
+        return;
+    }
+
+    WritePidToLock ();
+}
+
+void
+ReleaseLock (void)
+{
+    struct flock lock_request;
+
+    if (g_lock_fd == -1)
+        return;
+
+    memset (&lock_request, 0, sizeof (lock_request));
+    lock_request.l_type = F_UNLCK;
+    lock_request.l_whence = SEEK_SET;
+
+    if (fcntl (g_lock_fd, F_SETLK, &lock_request) == -1)
+        fprintf (stderr, "cpkg: warning: cannot release the package lock: %s\n", strerror (errno));
+
+    close (g_lock_fd);
+    g_lock_fd = -1;
+}
+
+// ---------------- 复制 ----------------
+
+/* 当 `destination` 不比 `source` 旧且大小相同时返回 true，
+ * 即该文件可复用、无需再次复制。 */
+static bool
+IsUpToDate (const struct stat *source, const char *destination)
+{
+    struct stat st;
+
+    if (stat (destination, &st) != 0)
+        return false;
+
+    return st.st_mtime >= source->st_mtime && st.st_size == source->st_size;
+}
+
+/* 把 `in` 的内容流式写入 `out`。 */
+static int
+StreamFile (FILE *in, FILE *out)
+{
+    char buffer[CHUNK_SIZE];
+    size_t read_bytes;
+
+    while ((read_bytes = fread (buffer, 1, sizeof (buffer), in)) > 0)
+    {
+        if (fwrite (buffer, 1, read_bytes, out) != read_bytes)
+            return -1;
+    }
+
+    return 0;
+}
+
+static int
+CopyFileIncremental (const char *source, const char *destination)
+{
+    struct stat st_source;
+    FILE *in = NULL;
+    FILE *out = NULL;
+    int result = -1;
+
+    if (stat (source, &st_source) != 0)
+    {
+        fprintf (stderr, "cpkg: cannot stat %s: %s\n", source, strerror (errno));
+        return -1;
+    }
+    if (!S_ISREG (st_source.st_mode))
+    {
+        fprintf (stderr, "cpkg: not a regular file: %s\n", source);
+        return -1;
+    }
+
+    if (IsUpToDate (&st_source, destination))
+        return 0;
+
+    if (MakeParentDirs (destination) != 0)
+        return -1;
+
+    in = fopen (source, "rb");
+    if (in == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot open %s: %s\n", source, strerror (errno));
+        return -1;
+    }
+
+    out = fopen (destination, "wb");
+    if (out == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot create %s: %s\n", destination, strerror (errno));
+        goto out;
+    }
+
+    if (StreamFile (in, out) != 0)
+    {
+        fprintf (stderr, "cpkg: cannot write %s: %s\n", destination, strerror (errno));
+        goto out;
+    }
+
+    if (fchmod (fileno (out), st_source.st_mode & 0777) != 0)
+        fprintf (stderr, "cpkg: warning: cannot set permissions on %s\n", destination);
+
+    result = 0;
+
+out:
+    fclose (in);
+    if (out != NULL && fclose (out) != 0)
+        result = -1;
+    return result;
+}
+
+/* 把 `source_dir` 复制到目录 `destination_dir`（不存在则创建）。 */
+static int
+CopyDirIncremental (const char *source_dir, const char *destination_dir)
+{
+    DIR *directory = NULL;
+    struct dirent *entry = NULL;
+    int result = 0;
+
+    directory = opendir (source_dir);
+    if (directory == NULL)
+        return -1;
+
+    if (mkdir (destination_dir, 0755) != 0 && errno != EEXIST)
+    {
+        fprintf (stderr, "cpkg: cannot create %s: %s\n", destination_dir, strerror (errno));
+        closedir (directory);
+        return -1;
+    }
+
+    while ((entry = readdir (directory)) != NULL)
+    {
+        char source_path[PATH_MAX];
+        char destination_path[PATH_MAX];
+        struct stat st;
+
+        if (strcmp (entry->d_name, ".") == 0 || strcmp (entry->d_name, "..") == 0)
+            continue;
+
+        if (snprintf (source_path, sizeof (source_path), "%s/%s", source_dir, entry->d_name) >=
+                (int) sizeof (source_path) ||
+            snprintf (destination_path, sizeof (destination_path), "%s/%s", destination_dir,
+                      entry->d_name) >= (int) sizeof (destination_path))
+        {
+            fprintf (stderr, "cpkg: path too long below %s\n", source_dir);
+            result = -1;
+            continue;
+        }
+
+        if (lstat (source_path, &st) != 0)
+            continue;
+
+        if (S_ISDIR (st.st_mode))
+            result |= CopyDirIncremental (source_path, destination_path);
+        else if (S_ISREG (st.st_mode))
+            result |= CopyFileIncremental (source_path, destination_path);
+    }
+
+    closedir (directory);
+    return result;
+}
+
+int
+copy_path_incremental (const char *source, const char *destination_base)
+{
+    const char *base = NULL;
+    char destination[PATH_MAX];
+    struct stat st;
+
+    if (source == NULL || destination_base == NULL)
+        return -1;
+    if (stat (source, &st) != 0)
+    {
+        fprintf (stderr, "cpkg: cannot stat %s: %s\n", source, strerror (errno));
+        return -1;
+    }
+
+    base = strrchr (source, '/');
+    base = base != NULL ? base + 1 : source;
+
+    if (snprintf (destination, sizeof (destination), "%s/%s", destination_base, base) >=
+        (int) sizeof (destination))
+        return -1;
+
+    if (S_ISDIR (st.st_mode))
+        return CopyDirIncremental (source, destination);
+    if (S_ISREG (st.st_mode))
+        return CopyFileIncremental (source, destination);
+
+    fprintf (stderr, "cpkg: unsupported file type: %s\n", source);
+    return -1;
+}
+
+// ---------------- 解压 ----------------
+
+/* 当归档成员名出于安全原因必须拒绝时返回 true。 */
+static bool
+IsUnsafeMemberName (const char *pathname)
+{
+    return pathname[0] == '/' || pathname[0] == '\0' || strstr (pathname, "../") != NULL ||
+           strcmp (pathname, "..") == 0 || strcmp (pathname, ".") == 0;
+}
+
+/* 把 `archive` 当前成员的所有数据块追加到 `buffer`。 */
+static int
+ReadMemberData (struct archive *archive, unsigned char **buffer, size_t *total, size_t *capacity)
+{
+    for (;;)
+    {
+        const void *block = NULL;
+        size_t size = 0;
+        int64_t offset = 0;
+        int status = archive_read_data_block (archive, &block, &size, &offset);
+
+        if (status == ARCHIVE_EOF)
+            return 0;
+        if (status != ARCHIVE_OK)
+            return -1;
+
+        if (size == 0)
+            continue;
+
+        if (block == NULL)
+            return -1;
+
+        if (*total + size > *capacity)
+        {
+            size_t grown_capacity = *total + size + 4096;
+            unsigned char *grown = realloc (*buffer, grown_capacity);
+
+            if (grown == NULL)
+                return -1;
+
+            *buffer = grown;
+            *capacity = grown_capacity;
+        }
+
+        if (*buffer == NULL)
+            return -1;
+
+        memcpy (*buffer + *total, block, size);
+        *total += size;
+    }
+}
+
+unsigned char *
+DecompressGzipToMemory (const unsigned char *compressed_data, size_t compressed_len,
+                        size_t *out_len)
+{
+    struct archive *archive = NULL;
+    struct archive_entry *entry = NULL;
+    unsigned char *buffer = NULL;
+    unsigned char *shrunk = NULL;
+    size_t total = 0;
+    size_t capacity = 0;
+    int result = -1;
+
+    if (compressed_data == NULL || compressed_len == 0 || out_len == NULL)
+        return NULL;
+    *out_len = 0;
+
+    archive = archive_read_new ();
+    if (archive == NULL)
+        return NULL;
+
+    archive_read_support_filter_gzip (archive);
+    archive_read_support_format_tar (archive);
+    archive_read_support_format_raw (archive);
+
+    if (archive_read_open_memory (archive, compressed_data, compressed_len) != ARCHIVE_OK)
+        goto out;
+    if (archive_read_next_header (archive, &entry) != ARCHIVE_OK)
+        goto out;
+    if (ReadMemberData (archive, &buffer, &total, &capacity) != 0)
+        goto out;
+
+    if (total > 0)
+    {
+        shrunk = realloc (buffer, total + 1);
+        if (shrunk != NULL)
+            buffer = shrunk;
+
+        // 追加一个 NUL，使调用者可以把数据当作 C 字符串处理。
+        buffer[total] = '\0';
+    }
+
+    *out_len = total;
+    result = 0;
+
+out:
+    archive_read_free (archive);
+    if (result != 0)
+    {
+        free (buffer);
+        return NULL;
+    }
+
+    return buffer;
+}
+
+/* 把 `archive` 当前成员的数据写入 `dest_path`。 */
+static int
+ExtractMember (struct archive *archive, struct archive_entry *entry, const char *dest_path)
+{
+    FILE *file = NULL;
+    int status;
+
+    if (MakeParentDirs (dest_path) != 0)
+        return -1;
+
+    file = fopen (dest_path, "wb");
+    if (file == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot create %s: %s\n", dest_path, strerror (errno));
+        return -1;
+    }
+
+    for (;;)
+    {
+        const void *block = NULL;
+        size_t size = 0;
+        int64_t offset = 0;
+
+        status = archive_read_data_block (archive, &block, &size, &offset);
+        if (status == ARCHIVE_EOF)
+            break;
+        if (status != ARCHIVE_OK)
+        {
+            fprintf (stderr, "cpkg: cannot read data for %s\n", dest_path);
+            fclose (file);
+            return -1;
+        }
+        if (fwrite (block, 1, size, file) != size)
+        {
+            fprintf (stderr, "cpkg: cannot write %s\n", dest_path);
+            fclose (file);
+            return -1;
+        }
+    }
+
+    if (fclose (file) != 0)
+        return -1;
+
+    chmod (dest_path, archive_entry_mode (entry) & 0777);
+    return 0;
+}
+
+int
+DecompressPocketToDir (const unsigned char *pocket_gzip, size_t pocket_len, const char *dest_dir)
+{
+    struct archive *archive = NULL;
+    struct archive_entry *entry = NULL;
+    int status;
+    int result = -1;
+
+    if (pocket_gzip == NULL || pocket_len == 0 || dest_dir == NULL)
+        return -1;
+
+    if (mkdir (dest_dir, 0755) != 0 && errno != EEXIST)
+        return -1;
+
+    archive = archive_read_new ();
+    if (archive == NULL)
+        return -1;
+
+    archive_read_support_filter_gzip (archive);
+    archive_read_support_format_tar (archive);
+
+    if (archive_read_open_memory (archive, pocket_gzip, pocket_len) != ARCHIVE_OK)
+        goto out;
+
+    while ((status = archive_read_next_header (archive, &entry)) == ARCHIVE_OK)
+    {
+        const char *pathname = archive_entry_pathname (entry);
+        char dest_path[PATH_MAX];
+
+        if (pathname == NULL)
+            continue;
+
+        if (IsUnsafeMemberName (pathname))
+        {
+            fprintf (stderr, "cpkg: refusing unsafe archive member: %s\n", pathname);
+            goto out;
+        }
+
+        if (snprintf (dest_path, sizeof (dest_path), "%s/%s", dest_dir, pathname) >=
+            (int) sizeof (dest_path))
+        {
+            fprintf (stderr, "cpkg: archive member path too long: %s\n", pathname);
+            goto out;
+        }
+
+        if (archive_entry_filetype (entry) == AE_IFDIR)
+        {
+            if (MakeDirs (dest_path) != 0)
+            {
+                fprintf (stderr, "cpkg: cannot create %s: %s\n", dest_path, strerror (errno));
+                goto out;
+            }
+            continue;
+        }
+
+        if (archive_entry_filetype (entry) == AE_IFREG &&
+            ExtractMember (archive, entry, dest_path) != 0)
+            goto out;
+    }
+
+    if (status != ARCHIVE_EOF)
+    {
+        fprintf (stderr, "cpkg: cannot read the archive: %s\n", archive_error_string (archive));
+        goto out;
+    }
+
+    result = 0;
+
+out:
+    archive_read_free (archive);
+    return result;
+}
+
+// ---------------- JSON 解析 ----------------
+
+static void
+ParseJsonString (const cJSON *root, const char *key, char *dest, size_t dest_size)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive (root, key);
+
+    if (cJSON_IsString (item) && item->valuestring != NULL)
+        SafeStrcpy (dest, item->valuestring, dest_size);
+}
+
+static bool
+ParseJsonBool (const cJSON *root, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive (root, key);
+
+    return cJSON_IsBool (item) && cJSON_IsTrue (item);
+}
+
+static void
+ParseJsonStringArray (const cJSON *root, const char *key, char ***array, int *count)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive (root, key);
+    const cJSON *element = NULL;
+    char **parsed = NULL;
+    int size;
+    int index = 0;
+
+    if (!cJSON_IsArray (item))
+        return;
+
+    size = cJSON_GetArraySize (item);
+    if (size <= 0)
+        return;
+
+    parsed = calloc ((size_t) size, sizeof (char *));
+    if (parsed == NULL)
+        return;
+
+    cJSON_ArrayForEach (element, item)
+    {
+        const char *value = "";
+
+        if (cJSON_IsString (element) && element->valuestring != NULL)
+            value = element->valuestring;
+
+        parsed[index] = strdup (value);
+        if (parsed[index] == NULL)
+        {
+            FreeStringArray (parsed, index);
+            return;
+        }
+        index++;
+    }
+
+    *array = parsed;
+    *count = index;
+}
+
+Config *
+ParseConfigFromJson (const char *json_text)
+{
+    cJSON *root = NULL;
+    Config *config = NULL;
+
+    if (json_text == NULL)
+        return NULL;
+
+    root = cJSON_Parse (json_text);
+    if (root == NULL)
+    {
+        fprintf (stderr, "cpkg: cannot parse the embedded configuration JSON.\n");
+        return NULL;
+    }
+
+    config = calloc (1, sizeof (Config));
+    if (config == NULL)
+    {
+        cJSON_Delete (root);
+        return NULL;
+    }
+
+    ParseJsonString (root, "PocketName", config->pocket_name, sizeof (config->pocket_name));
+    ParseJsonString (root, "version", config->version, sizeof (config->version));
+    ParseJsonString (root, "license", config->license, sizeof (config->license));
+    ParseJsonString (root, "description", config->description, sizeof (config->description));
+    ParseJsonString (root, "homepage", config->homepage, sizeof (config->homepage));
+    ParseJsonString (root, "repository", config->repository, sizeof (config->repository));
+    ParseJsonString (root, "default_libs_dir", config->default_libs_dir,
+                     sizeof (config->default_libs_dir));
+    ParseJsonString (root, "default_include_dir", config->default_include_dir,
+                     sizeof (config->default_include_dir));
+    ParseJsonString (root, "default_manual_dir", config->default_manual_dir,
+                     sizeof (config->default_manual_dir));
+
+    config->strict = ParseJsonBool (root, "strict");
+    config->flatten = ParseJsonBool (root, "flatten");
+    config->ignore_hidden = ParseJsonBool (root, "ignore_hidden");
+    config->follow_symlinks = ParseJsonBool (root, "follow_symlinks");
+
+    ParseJsonStringArray (root, "authors", &config->authors, &config->author_count);
+    ParseJsonStringArray (root, "include_patterns", &config->include_patterns,
+                          &config->include_count);
+    ParseJsonStringArray (root, "lib_patterns", &config->lib_patterns, &config->lib_count);
+    ParseJsonStringArray (root, "manual_patterns", &config->manual_patterns, &config->manual_count);
+    ParseJsonStringArray (root, "exclude_patterns", &config->exclude_patterns,
+                          &config->exclude_count);
+    ParseJsonStringArray (root, "special_files", &config->special_files, &config->special_count);
+
+    cJSON_Delete (root);
+    return config;
+}
+
+// ---------------- 安装辅助 ----------------
+
+int
+copy_file_simple (const char *source, const char *destination)
+{
+    FILE *in = NULL;
+    FILE *out = NULL;
+    int result = -1;
+    struct stat st;
+
+    in = fopen (source, "rb");
+    if (in == NULL)
+        return -1;
+
+    out = fopen (destination, "wb");
+    if (out == NULL)
+    {
+        fclose (in);
+        return -1;
+    }
+
+    if (StreamFile (in, out) != 0)
+        goto out;
+
+    if (stat (source, &st) == 0)
+        fchmod (fileno (out), st.st_mode & 0777);
+    result = 0;
+
+out:
+    fclose (in);
+    if (fclose (out) != 0)
+        result = -1;
+    return result;
+}
+
+int
+remove_directory (const char *path)
+{
+    DIR *directory = NULL;
+    struct dirent *entry = NULL;
+    char full_path[PATH_MAX];
+
+    directory = opendir (path);
+    if (directory == NULL)
+        return -1;
+
+    while ((entry = readdir (directory)) != NULL)
+    {
+        struct stat st;
+
+        if (strcmp (entry->d_name, ".") == 0 || strcmp (entry->d_name, "..") == 0)
+            continue;
+        if (snprintf (full_path, sizeof (full_path), "%s/%s", path, entry->d_name) >=
+            (int) sizeof (full_path))
+            continue;
+        if (lstat (full_path, &st) != 0)
+            continue;
+
+        if (S_ISDIR (st.st_mode))
+            remove_directory (full_path);
+        else
+            unlink (full_path);
+    }
+
+    closedir (directory);
+    return rmdir (path);
+}
+
+void
+install_list_init (InstallList *list)
+{
+    if (list == NULL)
+        return;
+
     list->paths = NULL;
     list->count = 0;
     list->capacity = 0;
 }
-int install_list_add(InstallList *list, const char *path) {
-    if (!list || !path) return -1;
-    if (list->count >= list->capacity) {
-        int new_cap = list->capacity ? list->capacity * 2 : 16;
-        char **new_paths = realloc(list->paths, sizeof(char*) * new_cap);
-        if (!new_paths) return -1;
-        list->paths = new_paths;
-        list->capacity = new_cap;
-    }
-    list->paths[list->count] = strdup(path);
-    if (!list->paths[list->count]) return -1;
+
+/* 为再添加一个条目腾出空间，成功返回 0。 */
+static int
+GrowInstallList (InstallList *list)
+{
+    char **grown;
+    int capacity;
+
+    if (list->count < list->capacity)
+        return 0;
+
+    capacity = list->capacity != 0 ? list->capacity * 2 : 16;
+    grown = realloc (list->paths, sizeof (char *) * (size_t) capacity);
+    if (grown == NULL)
+        return -1;
+
+    list->paths = grown;
+    list->capacity = capacity;
+    return 0;
+}
+
+int
+install_list_add (InstallList *list, const char *path)
+{
+    if (list == NULL || path == NULL)
+        return -1;
+    if (GrowInstallList (list) != 0)
+        return -1;
+
+    list->paths[list->count] = strdup (path);
+    if (list->paths[list->count] == NULL)
+        return -1;
+
     list->count++;
     return 0;
 }
-void install_list_free(InstallList *list) {
-    if (!list) return;
-    for (int i = 0; i < list->count; i++) free(list->paths[i]);
-    free(list->paths);
-    list->paths = NULL;
-    list->count = 0;
-    list->capacity = 0;
+
+void
+install_list_free (InstallList *list)
+{
+    if (list == NULL)
+        return;
+
+    FreeStringArray (list->paths, list->count);
+    install_list_init (list);
 }
 
-/* 注意：rel_path 基于 g_src_dir 计算，保留源目录结构，避免全部被扁平化 */
-static int nftw_install_cb(const char *fpath, const struct stat *sb,
-                           int typeflag, struct FTW *ftwbuf) {
-    (void)sb; (void)ftwbuf;
+/* 把一个载荷文件复制到每个目标基目录并记录下来。
+ * 相对路径基于 g_src_dir 计算，从而保留载荷的目录结构而不被扁平化。 */
+static int
+InstallOneFile (const char *path, const char *relative)
+{
+    int i;
 
-    size_t src_len = strlen(g_src_dir);
-    const char *rel_path = fpath + src_len;
-    if (*rel_path == '/') rel_path++;
-    if (*rel_path == '\0') return 0;  /* 根目录本身跳过 */
+    for (i = 0; i < g_dst_count; i++)
+    {
+        char destination[PATH_MAX];
 
-    if (typeflag == FTW_F) {
-        for (int i = 0; i < g_dst_count; i++) {
-            if (!g_dst_bases[i]) continue;
-            char dst_path[PATH_MAX];
-            snprintf(dst_path, sizeof(dst_path), "%s/%s", g_dst_bases[i], rel_path);
-
-            /* 用 mkdir_p 递归创建父目录，保证多级路径也能一次到位 */
-            char *dir = strdup(dst_path);
-            if (!dir) return -1;
-            char *dirpart = dirname(dir);
-            if (mkdir_p(dirpart) != 0) {
-                fprintf(stderr, "Failed to create directory %s: %s\n",
-                        dirpart, strerror(errno));
-                free(dir);
-                return -1;
-            }
-            free(dir);
-
-            if (copy_file_simple(fpath, dst_path) != 0) {
-                fprintf(stderr, "Failed to copy %s to %s\n", fpath, dst_path);
-                return -1;
-            }
-            if (install_list_add(g_install_list, dst_path) != 0) {
-                fprintf(stderr, "Failed to record installation path\n");
-                return -1;
-            }
+        if (g_dst_bases[i] == NULL)
+            continue;
+        if (snprintf (destination, sizeof (destination), "%s/%s", g_dst_bases[i], relative) >=
+            (int) sizeof (destination))
+        {
+            fprintf (stderr, "cpkg: destination path too long: %s\n", relative);
+            return -1;
         }
-    } else if (typeflag == FTW_D) {
-        for (int i = 0; i < g_dst_count; i++) {
-            if (!g_dst_bases[i]) continue;
-            char dst_path[PATH_MAX];
-            snprintf(dst_path, sizeof(dst_path), "%s/%s", g_dst_bases[i], rel_path);
-            if (mkdir_p(dst_path) != 0) {
-                fprintf(stderr, "Failed to create directory %s: %s\n",
-                        dst_path, strerror(errno));
-                return -1;
-            }
+        if (MakeParentDirs (destination) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot create the directory for %s: %s\n", destination,
+                     strerror (errno));
+            return -1;
+        }
+        if (copy_file_simple (path, destination) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot copy %s to %s\n", path, destination);
+            return -1;
+        }
+        if (install_list_add (g_install_list, destination) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot record %s\n", destination);
+            return -1;
         }
     }
+
     return 0;
 }
 
-int install_dir_to_multi(const char *src_dir, const char **dst_bases,
-                         int dst_count, InstallList *list) {
-    if (!src_dir || !dst_bases || dst_count <= 0 || !list) return -1;
+/* 在每个目标基目录下创建载荷中的一个目录。 */
+static int
+InstallOneDirectory (const char *relative)
+{
+    int i;
 
-    /* 先把每个目标基目录 mkdir -p 出来，
-       避免源目录下没有子目录时目标基目录缺失 */
-    for (int i = 0; i < dst_count; i++) {
-        if (!dst_bases[i]) continue;
-        if (mkdir_p(dst_bases[i]) != 0) {
-            fprintf(stderr, "Failed to create destination base %s: %s\n",
-                    dst_bases[i], strerror(errno));
+    for (i = 0; i < g_dst_count; i++)
+    {
+        char destination[PATH_MAX];
+
+        if (g_dst_bases[i] == NULL)
+            continue;
+        if (snprintf (destination, sizeof (destination), "%s/%s", g_dst_bases[i], relative) >=
+            (int) sizeof (destination))
+        {
+            fprintf (stderr, "cpkg: destination path too long: %s\n", relative);
+            return -1;
+        }
+        if (MakeDirs (destination) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot create %s: %s\n", destination, strerror (errno));
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+static int
+NftwInstallCallback (const char *path, const struct stat *sb, int typeflag, struct FTW *ftw)
+{
+    const char *relative;
+    size_t source_len;
+
+    (void) sb;
+    (void) ftw;
+
+    source_len = strlen (g_src_dir);
+    relative = path + source_len;
+    if (*relative == '/')
+        relative++;
+    if (*relative == '\0')
+        return 0;
+
+    if (typeflag == FTW_F)
+        return InstallOneFile (path, relative);
+    if (typeflag == FTW_D)
+        return InstallOneDirectory (relative);
+
+    return 0;
+}
+
+int
+install_dir_to_multi (const char *src_dir, const char *const *dst_bases, int dst_count,
+                      InstallList *list)
+{
+    int i;
+
+    if (src_dir == NULL || dst_bases == NULL || dst_count <= 0 || list == NULL)
+        return -1;
+
+    for (i = 0; i < dst_count; i++)
+    {
+        if (dst_bases[i] == NULL)
+            continue;
+        if (MakeDirs (dst_bases[i]) != 0)
+        {
+            fprintf (stderr, "cpkg: cannot create %s: %s\n", dst_bases[i], strerror (errno));
             return -1;
         }
     }
@@ -1186,38 +2009,13 @@ int install_dir_to_multi(const char *src_dir, const char **dst_bases,
     g_dst_bases = dst_bases;
     g_dst_count = dst_count;
     g_install_list = list;
-    g_src_dir = src_dir;   /* 记录源目录，回调里用于计算相对路径 */
-    if (nftw(src_dir, nftw_install_cb, 20, FTW_PHYS) != 0) {
-        fprintf(stderr, "nftw traversal failed for %s\n", src_dir);
+    g_src_dir = src_dir;
+
+    if (nftw (src_dir, NftwInstallCallback, 20, FTW_PHYS) != 0)
+    {
+        fprintf (stderr, "cpkg: cannot traverse %s\n", src_dir);
         return -1;
     }
-    return 0;
-}
 
-void fprint_json_string(FILE* f, const char* str) {
-    if (!str) {
-        fputs("null", f);
-        return;
-    }
-    fputc('"', f);
-    while (*str) {
-        char c = *str++;
-        switch (c) {
-            case '"':  fputs("\\\"", f); break;
-            case '\\': fputs("\\\\", f); break;
-            case '\b': fputs("\\b", f);  break;
-            case '\f': fputs("\\f", f);  break;
-            case '\n': fputs("\\n", f);  break;
-            case '\r': fputs("\\r", f);  break;
-            case '\t': fputs("\\t", f);  break;
-            default:
-                if (c < 32) {
-                    fprintf(f, "\\u%04x", (unsigned char)c);
-                } else {
-                    fputc(c, f);
-                }
-                break;
-        }
-    }
-    fputc('"', f);
+    return 0;
 }

@@ -16,15 +16,22 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#include <stdio.h>
-#include <stdbool.h>
-#include <unistd.h>
-#include <string.h>
-#include <stdlib.h>
+
+/* glob (3) 与 strdup (3) 属于 POSIX 扩展；这里显式声明特性宏，
+ * 使代码在 CMakeLists.txt 使用的严格 -std=c99 下依然合法。 */
+#define _XOPEN_SOURCE 700
+
 #include <dirent.h>
-#include <limits.h>
-#include <sys/stat.h>
 #include <glob.h>
+#include <limits.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "openapi.h"
 #include "outerror.h"
 #include "utils.h"
@@ -33,182 +40,350 @@
 #define PATH_MAX 4096
 #endif
 
-int CPKG_build(char *BuildPath) {
-    if (chdir(BuildPath) != 0) return ChangeDir;
+#define CPKG_DIR ".cpkg"
+#define CONFIG_FILE "./config.txt"
+#define OUT_NAME_SIZE 512
 
-    printf("reading config.txt... ");
-    char *ConfigPath = "./config.txt";
-    Config *config = ReadConfig(ConfigPath);
-    if (config == NULL) return ReadConfigFile;
-    printf("done.\n");
+/* 把 `patterns` 匹配到的文件全部复制到 `destination`。
+ * 单个模式未匹配只给警告；若所有模式都没匹配到，则返回 `pattern_error`。
+ * 成功返回 0。 */
+static int
+CopyMatches (const char **patterns, int count, const char *destination, int pattern_error)
+{
+    int matched = 0;
+    int i;
 
-    printf("checking .cpkg directory... ");
-    if (!is_dir(".cpkg")) {
-        if (mkdir(".cpkg", 0755) != 0) { FreeConfig(config); return CreateCpkgDir; }
-        printf("created.\n");
-    } else printf("exists.\n");
+    for (i = 0; i < count; i++)
+    {
+        const char *pattern = patterns[i];
+        glob_t matches;
+        size_t j;
+        int glob_result;
 
-    printf("creating config.json... ");
-    FILE *ConfigFile = fopen(".cpkg/config.json", "w");
-    if (ConfigFile == NULL) { FreeConfig(config); return CreateConfigJsonFile; }
-    char *ConfFileInfo = ChangeStructToJson(config);
-    if (ConfFileInfo == NULL) { fclose(ConfigFile); FreeConfig(config); return ParseConfigFormat; }
-    fprintf(ConfigFile, "%s", ConfFileInfo);
-    fflush(ConfigFile);
-    free(ConfFileInfo);
-    fclose(ConfigFile);
-    printf("done.\n");
+        if (pattern == NULL || pattern[0] == '\0')
+            continue;
 
-    // 复制库文件
-    printf("copying library files to .cpkg/libs... ");
-    if (!is_dir(".cpkg/libs")) {
-        if (mkdir(".cpkg/libs", 0755) != 0) { FreeConfig(config); return CreateLibsDir; }
-    }
-    for (int i = 0; i < config->lib_count; i++) {
-        char *pattern = config->lib_patterns[i];
-        if (!pattern || strlen(pattern) == 0) continue;
-        glob_t glob_result;
-        memset(&glob_result, 0, sizeof(glob_result));
-        int ret = glob(pattern, GLOB_NOCHECK | GLOB_TILDE, NULL, &glob_result);
-        if (ret != 0) {
-            fprintf(stderr, "Failed to expand pattern: %s\n", pattern);
-            globfree(&glob_result);
-            FreeConfig(config);
-            return LibNotExist;
+        memset (&matches, 0, sizeof (matches));
+        glob_result = glob (pattern, 0, NULL, &matches);
+
+        if (glob_result == GLOB_NOMATCH)
+        {
+            fprintf (stderr, "cpkg: warning: pattern '%s' matched no file.\n", pattern);
+            globfree (&matches);
+            continue;
         }
-        for (size_t j = 0; j < glob_result.gl_pathc; j++) {
-            char *src = glob_result.gl_pathv[j];
-            if (copy_path_incremental(src, ".cpkg/libs") != 0) {
-                fprintf(stderr, "Failed to copy %s to .cpkg/libs\n", src);
-                globfree(&glob_result);
-                FreeConfig(config);
-                return LibNotExist;
+        if (glob_result != 0)
+        {
+            fprintf (stderr, "cpkg: cannot expand pattern '%s'.\n", pattern);
+            globfree (&matches);
+            return pattern_error;
+        }
+
+        for (j = 0; j < matches.gl_pathc; j++)
+        {
+            if (copy_path_incremental (matches.gl_pathv[j], destination) != 0)
+            {
+                fprintf (stderr, "cpkg: cannot copy %s to %s.\n", matches.gl_pathv[j], destination);
+                globfree (&matches);
+                return pattern_error;
             }
+            matched++;
         }
-        globfree(&glob_result);
+        globfree (&matches);
     }
-    printf("done.\n");
 
-    // 复制头文件
-    printf("copying include files to .cpkg/include... ");
-    if (!is_dir(".cpkg/include")) {
-        if (mkdir(".cpkg/include", 0755) != 0) { FreeConfig(config); return CreateIncludeDir; }
+    if (count > 0 && matched == 0)
+    {
+        fprintf (stderr, "cpkg: none of the patterns for %s matched a file.\n", destination);
+        return pattern_error;
     }
-    for (int i = 0; i < config->include_count; i++) {
-        char *pattern = config->include_patterns[i];
-        if (!pattern || strlen(pattern) == 0) continue;
-        glob_t glob_result;
-        memset(&glob_result, 0, sizeof(glob_result));
-        int ret = glob(pattern, GLOB_NOCHECK | GLOB_TILDE, NULL, &glob_result);
-        if (ret != 0) {
-            fprintf(stderr, "Failed to expand pattern: %s\n", pattern);
-            globfree(&glob_result);
-            FreeConfig(config);
-            return IncludeNotExist;
-        }
-        for (size_t j = 0; j < glob_result.gl_pathc; j++) {
-            char *src = glob_result.gl_pathv[j];
-            if (copy_path_incremental(src, ".cpkg/include") != 0) {
-                fprintf(stderr, "Failed to copy %s to .cpkg/include\n", src);
-                globfree(&glob_result);
-                FreeConfig(config);
-                return IncludeNotExist;
-            }
-        }
-        globfree(&glob_result);
-    }
-    printf("done.\n");
 
-    // 复制手册文件
-    printf("copying manual files to .cpkg/manual... ");
-    if (!is_dir(".cpkg/manual")) {
-        if (mkdir(".cpkg/manual", 0755) != 0) { FreeConfig(config); return CreateManualDir; }
-    }
-    for (int i = 0; i < config->manual_count; i++) {
-        char *pattern = config->manual_patterns[i];
-        if (!pattern || strlen(pattern) == 0) continue;
-        glob_t glob_result;
-        memset(&glob_result, 0, sizeof(glob_result));
-        int ret = glob(pattern, GLOB_NOCHECK | GLOB_TILDE, NULL, &glob_result);
-        if (ret != 0) {
-            fprintf(stderr, "Failed to expand pattern: %s\n", pattern);
-            globfree(&glob_result);
-            FreeConfig(config);
-            return ManualNotExist;
-        }
-        for (size_t j = 0; j < glob_result.gl_pathc; j++) {
-            char *src = glob_result.gl_pathv[j];
-            if (copy_path_incremental(src, ".cpkg/manual") != 0) {
-                fprintf(stderr, "Failed to copy %s to .cpkg/manual\n", src);
-                globfree(&glob_result);
-                FreeConfig(config);
-                return ManualNotExist;
-            }
-        }
-        globfree(&glob_result);
-    }
-    printf("done.\n");
-
-    // 压缩 config.json
-    printf("compressing config.json... ");
-    size_t jsonSize = 0;
-    unsigned char *gzipConfig = GzipToMemory(".cpkg/config.json", &jsonSize);
-    if (!gzipConfig) { FreeConfig(config); return GzipConfigFile; }
-    printf("done.\n");
-
-    // 压缩 libs、include 和 manual
-    printf("compressing libs, include and manual directories... ");
-    size_t pocketSize = 0;
-    unsigned char *gzipPocket = GzipToMemoryDir(".cpkg/libs",
-                                                ".cpkg/include",
-                                                ".cpkg/manual",
-                                                &pocketSize);
-    if (!gzipPocket) { free(gzipConfig); FreeConfig(config); return GzipPocketFile; }
-    printf("done.\n");
-
-    // 打包
-    size_t dataSize = sizeof(unsigned int) + jsonSize + sizeof(unsigned int) + pocketSize;
-    unsigned char *dataBuf = (unsigned char*)malloc(dataSize);
-    if (!dataBuf) { free(gzipConfig); free(gzipPocket); FreeConfig(config); return MemoryAllocError; }
-    unsigned char *ptr = dataBuf;
-    memcpy(ptr, &jsonSize, sizeof(unsigned int));
-    ptr += sizeof(unsigned int);
-    memcpy(ptr, gzipConfig, jsonSize);
-    ptr += jsonSize;
-    memcpy(ptr, &pocketSize, sizeof(unsigned int));
-    ptr += sizeof(unsigned int);
-    memcpy(ptr, gzipPocket, pocketSize);
-
-    // 计算哈希
-    unsigned char hash[32];
-    unsigned int hashLen = 0;
-    printf("calculating SHA-256 hash... ");
-    if (ComputeSha256(dataBuf, dataSize, hash, &hashLen) != 0) {
-        free(dataBuf); free(gzipConfig); free(gzipPocket); FreeConfig(config);
-        return HashComputeError;
-    }
-    printf("done.\nSHA-256: ");
-    for (unsigned int i = 0; i < hashLen; i++) printf("%02x", hash[i]);
-    printf("\n");
-
-    // 写入 .cpl 文件
-    printf("creating final package file... ");
-    char OutFileName[256];
-    snprintf(OutFileName, sizeof(OutFileName), "%s-%s.cpl", config->PocketName, config->version);
-    FILE *OutFile = fopen(OutFileName, "wb");
-    if (OutFile == NULL) {
-        free(dataBuf); free(gzipConfig); free(gzipPocket); FreeConfig(config);
-        return CreateEndFile;
-    }
-    fwrite(MAGIC, sizeof(char), MAGIC_LEN, OutFile);
-    fwrite(hash, 1, hashLen, OutFile);
-    fwrite(dataBuf, 1, dataSize, OutFile);
-    fclose(OutFile);
-    free(dataBuf);
-    free(gzipConfig);
-    free(gzipPocket);
-    FreeConfig(config);
-    printf("done.\n");
-    fprintf(stdout, "Package built successfully: %s\n", OutFileName);
     return Successful;
+}
+
+/* 目录 `path` 尚不存在时创建它。 */
+static bool
+EnsureDirectory (const char *path)
+{
+    if (is_dir (path))
+        return true;
+
+    return mkdir (path, 0755) == 0;
+}
+
+/* 删除上一次的暂存目录，避免残留文件（例如已从 config.txt 中删掉的库）
+ * 被再次打进新包。 */
+static int
+ResetStagingDir (void)
+{
+    struct stat st;
+
+    if (lstat (CPKG_DIR, &st) != 0)
+        return 0;
+
+    if (S_ISLNK (st.st_mode))
+    {
+        fprintf (stderr,
+                 "cpkg: %s is a symbolic link; refusing to package files "
+                 "that are not part of the project.\n",
+                 CPKG_DIR);
+        return -1;
+    }
+
+    if (!S_ISDIR (st.st_mode))
+    {
+        fprintf (stderr, "cpkg: %s exists and is not a directory.\n", CPKG_DIR);
+        return -1;
+    }
+
+    return remove_directory (CPKG_DIR);
+}
+
+/* 创建 .cpkg/libs、.cpkg/include、.cpkg/manual 三个目录。 */
+static int
+CreateStagingDirs (void)
+{
+    if (!EnsureDirectory (CPKG_DIR))
+        return CreateCpkgDir;
+    if (!EnsureDirectory (CPKG_DIR "/libs"))
+        return CreateLibsDir;
+    if (!EnsureDirectory (CPKG_DIR "/include"))
+        return CreateIncludeDir;
+    if (!EnsureDirectory (CPKG_DIR "/manual"))
+        return CreateManualDir;
+
+    return Successful;
+}
+
+/* 把 config.txt 引用的文件全部暂存到 .cpkg/ 下。 */
+static int
+StageFiles (const Config *config)
+{
+    int result;
+
+    printf ("copying library files... ");
+    fflush (stdout);
+    result = CopyMatches ((const char **) config->lib_patterns, config->lib_count, CPKG_DIR "/libs",
+                          LibNotExist);
+    if (result != Successful)
+        return result;
+    printf ("done.\n");
+
+    printf ("copying include files... ");
+    fflush (stdout);
+    result = CopyMatches ((const char **) config->include_patterns, config->include_count,
+                          CPKG_DIR "/include", IncludeNotExist);
+    if (result != Successful)
+        return result;
+    printf ("done.\n");
+
+    printf ("copying manual files... ");
+    fflush (stdout);
+    result = CopyMatches ((const char **) config->manual_patterns, config->manual_count,
+                          CPKG_DIR "/manual", ManualNotExist);
+    if (result != Successful)
+        return result;
+    printf ("done.\n");
+
+    return Successful;
+}
+
+/* 根据内存中的配置写出 .cpkg/config.json。 */
+static int
+WriteJsonConfig (const Config *config)
+{
+    FILE *fp = NULL;
+    char *json = NULL;
+
+    json = ChangeStructToJson (config);
+    if (json == NULL)
+        return ParseConfigFormat;
+
+    fp = fopen (CPKG_DIR "/config.json", "wb");
+    if (fp == NULL)
+    {
+        free (json);
+        return CreateConfigJsonFile;
+    }
+
+    if (fputs (json, fp) == EOF || fflush (fp) != 0)
+    {
+        fclose (fp);
+        free (json);
+        return CreateConfigJsonFile;
+    }
+
+    free (json);
+    if (fclose (fp) != 0)
+        return CreateConfigJsonFile;
+
+    return Successful;
+}
+
+/* 组装位于魔术字之后、参与哈希与存储的字节流：
+     <json_size:u32> <json_gzip> <pocket_size:u32> <pocket_gzip> */
+static unsigned char *
+AssembleDataBlock (const unsigned char *json, size_t json_size, const unsigned char *pocket,
+                   size_t pocket_size)
+{
+    cpl_size_t json_field = (cpl_size_t) json_size;
+    cpl_size_t pocket_field = (cpl_size_t) pocket_size;
+    size_t total = sizeof (cpl_size_t) + json_size + sizeof (cpl_size_t) + pocket_size;
+    unsigned char *block = malloc (total);
+
+    if (block == NULL)
+        return NULL;
+
+    memcpy (block, &json_field, sizeof (json_field));
+    memcpy (block + sizeof (json_field), json, json_size);
+    memcpy (block + sizeof (json_field) + json_size, &pocket_field, sizeof (pocket_field));
+    memcpy (block + sizeof (json_field) + json_size + sizeof (pocket_field), pocket, pocket_size);
+
+    return block;
+}
+
+/* 把魔术字 + 摘要 + 数据块写入 `file_name`。 */
+static int
+WritePackageFile (const char *file_name, const unsigned char *digest, unsigned int digest_len,
+                  const unsigned char *data, size_t size)
+{
+    FILE *fp = NULL;
+    int result = Successful;
+
+    fp = fopen (file_name, "wb");
+    if (fp == NULL)
+        return CreateEndFile;
+
+    if (fwrite (MAGIC, 1, MAGIC_LEN, fp) != MAGIC_LEN ||
+        fwrite (digest, 1, digest_len, fp) != digest_len || fwrite (data, 1, size, fp) != size)
+        result = CreateEndFile;
+
+    if (fclose (fp) != 0)
+        result = CreateEndFile;
+
+    return result;
+}
+
+int
+CPKG_build (char *build_path)
+{
+    char origin[PATH_MAX];
+    char out_file[OUT_NAME_SIZE];
+    Config *config = NULL;
+    unsigned char *json_gzip = NULL;
+    unsigned char *pocket_gzip = NULL;
+    unsigned char *data_block = NULL;
+    unsigned char digest[SHA256_LEN];
+    unsigned int digest_len = 0;
+    size_t json_size = 0;
+    size_t pocket_size = 0;
+    size_t data_size;
+    int result = Successful;
+
+    if (build_path == NULL || build_path[0] == '\0')
+        return ChangeDir;
+
+    // 记住调用者的当前目录：无论成功失败，进程最后都要回到这里。
+    if (getcwd (origin, sizeof (origin)) == NULL)
+        return ChangeDir;
+    if (chdir (build_path) != 0)
+    {
+        fprintf (stderr, "cpkg: cannot enter %s.\n", build_path);
+        return ChangeDir;
+    }
+
+    printf ("reading config.txt... ");
+    config = ReadConfig (CONFIG_FILE);
+    if (config == NULL)
+    {
+        result = ReadConfigFile;
+        goto out;
+    }
+    printf ("done.\n");
+
+    if (!IsSafePackageName (config->pocket_name))
+    {
+        fprintf (stderr, "cpkg: invalid PocketName '%s'.\n", config->pocket_name);
+        result = InvalidPackageName;
+        goto out;
+    }
+
+    printf ("preparing %s... ", CPKG_DIR);
+    if (ResetStagingDir () != 0 || CreateStagingDirs () != Successful)
+    {
+        result = CreateCpkgDir;
+        goto out;
+    }
+    printf ("done.\n");
+
+    result = StageFiles (config);
+    if (result != Successful)
+        goto out;
+
+    result = WriteJsonConfig (config);
+    if (result != Successful)
+        goto out;
+
+    printf ("compressing configuration... ");
+    json_gzip = GzipToMemory (CPKG_DIR "/config.json", &json_size);
+    if (json_gzip == NULL || json_size == 0 || json_size > UINT32_MAX)
+    {
+        result = GzipConfigFile;
+        goto out;
+    }
+    printf ("done.\n");
+
+    printf ("compressing payload... ");
+    pocket_gzip =
+        GzipToMemoryDir (CPKG_DIR "/libs", CPKG_DIR "/include", CPKG_DIR "/manual", &pocket_size);
+    if (pocket_gzip == NULL || pocket_size == 0 || pocket_size > UINT32_MAX)
+    {
+        result = GzipPocketFile;
+        goto out;
+    }
+    printf ("done.\n");
+
+    data_block = AssembleDataBlock (json_gzip, json_size, pocket_gzip, pocket_size);
+    if (data_block == NULL)
+    {
+        result = MemoryAllocError;
+        goto out;
+    }
+    data_size = sizeof (cpl_size_t) + json_size + sizeof (cpl_size_t) + pocket_size;
+
+    printf ("calculating SHA-256 digest... ");
+    if (ComputeSha256 (data_block, data_size, digest, &digest_len) != 0 || digest_len != SHA256_LEN)
+    {
+        result = HashComputeError;
+        goto out;
+    }
+    printf ("done.\nSHA-256: ");
+    for (unsigned int i = 0; i < digest_len; i++)
+        printf ("%02x", digest[i]);
+    printf ("\n");
+
+    if (snprintf (out_file, sizeof (out_file), "%s-%s.cpl", config->pocket_name, config->version) >=
+        (int) sizeof (out_file))
+    {
+        result = InvalidPackageName;
+        goto out;
+    }
+
+    result = WritePackageFile (out_file, digest, digest_len, data_block, data_size);
+    if (result != Successful)
+        goto out;
+
+    printf ("Package built successfully: %s\n", out_file);
+
+out:
+    free (data_block);
+    free (pocket_gzip);
+    free (json_gzip);
+    FreeConfig (config);
+
+    // 即使失败也回到调用目录。
+    if (chdir (origin) != 0)
+        fprintf (stderr, "cpkg: cannot return to %s.\n", origin);
+
+    return result;
 }

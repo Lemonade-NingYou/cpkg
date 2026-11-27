@@ -14,150 +14,146 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with cpkg. If not, see <https://www.gnu.org/licenses/>.
-cmake_minimum_required(VERSION 3.12)
-project(Cpkg VERSION 2.0.0 LANGUAGES C)   # 更新版本号与 README 一致
+
+cmake_minimum_required(VERSION 3.16)
+
+project(Cpkg
+    VERSION 2.0.0
+    DESCRIPTION "A lightweight C package manager"
+    HOMEPAGE_URL "https://github.com/Lemonade-NingYou/cpkg"
+    LANGUAGES C)
+
+# Must match CPKG_VERSION in include/openapi.h.
+set(CPKG_VERSION "${PROJECT_VERSION}-beta")
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
-# 引入标准安装目录变量（如 CMAKE_INSTALL_BINDIR, CMAKE_INSTALL_DATADIR 等）
 include(GNUInstallDirs)
 
-# 自定义文档安装目录（share/doc/cpkg）
-set(CMAKE_INSTALL_DOCDIR ${CMAKE_INSTALL_DATADIR}/doc/${PROJECT_NAME}
-    CACHE PATH "Documentation installation directory")
+# ---------------- Sources ----------------
 
-include_directories(${CMAKE_SOURCE_DIR}/include)
-
-set(SOURCES
+set(CPKG_SOURCES
     src/main.c
     src/build.c
-    src/outerror.c
-    src/utils.c
     src/install.c
     src/remove.c
     src/list.c
     src/manual.c
-)
+    src/outerror.c
+    src/utils.c)
 
-add_executable(cpkg ${SOURCES})
+set(CPKG_HEADERS
+    include/openapi.h
+    include/outerror.h
+    include/utils.h)
 
-# ===================== 调试 / 静态分析 =====================
-option(CPKG_DEBUG "Enable GCC -fanalyzer and extended warnings" OFF)
+add_executable(cpkg ${CPKG_SOURCES} ${CPKG_HEADERS})
 
-if(CPKG_DEBUG)
-    target_compile_options(cpkg PRIVATE
-        -g -O0
-        -Wall -Wextra -Wpedantic
-        -Wformat=2 -Wshadow -Wconversion
-        -Wnull-dereference -Wduplicated-cond -Wduplicated-branches
-        -Wlogical-op -Wjump-misses-init
-        -fanalyzer
-    )
+target_include_directories(cpkg PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+set_target_properties(cpkg PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+# ---------------- Dependencies ----------------
+
+find_package(PkgConfig REQUIRED)
+
+pkg_check_modules(LIBARCHIVE REQUIRED IMPORTED_TARGET libarchive)
+pkg_check_modules(LIBYAML REQUIRED IMPORTED_TARGET yaml-0.1)
+pkg_check_modules(OPENSSL REQUIRED IMPORTED_TARGET openssl)
+
+# Some distributions ship the SHA-256 API in libcrypto only.
+pkg_check_modules(LIBCRYPTO REQUIRED IMPORTED_TARGET libcrypto)
+
+# cJSON: prefer pkg-config, fall back to a manual search for the library and
+# header used by old distributions that ship no cjson.pc.
+pkg_check_modules(CJSON QUIET IMPORTED_TARGET libcjson)
+if(NOT CJSON_FOUND)
+    find_path(CJSON_INCLUDE_DIR NAMES cjson/cJSON.h)
+    find_library(CJSON_LIBRARY NAMES cjson)
+    if(NOT CJSON_INCLUDE_DIR OR NOT CJSON_LIBRARY)
+        message(FATAL_ERROR
+            "cJSON was not found. Install libcjson-dev or set "
+            "CJSON_INCLUDE_DIR and CJSON_LIBRARY manually.")
+    endif()
+    set(CJSON_TARGET cjson_fallback)
+    add_library(${CJSON_TARGET} UNKNOWN IMPORTED)
+    set_target_properties(${CJSON_TARGET} PROPERTIES
+        IMPORTED_LOCATION "${CJSON_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${CJSON_INCLUDE_DIR}")
+else()
+    set(CJSON_TARGET PkgConfig::CJSON)
 endif()
 
-# ---- make debug-lint: 把 GCC -fanalyzer 结果写入 ./debug.log ----
-file(WRITE "${CMAKE_BINARY_DIR}/debug_lint.sh"
-"#!/bin/sh
-set -u
-cd \"${CMAKE_SOURCE_DIR}\"
-LOG=\"${CMAKE_SOURCE_DIR}/debug.log\"
-: > \"\$LOG\"
-echo \"=== GCC -fanalyzer report ===\" >> \"\$LOG\"
-echo \"=== Date: \$(date) ===\" >> \"\$LOG\"
-PKG_CFLAGS=\"\$(pkg-config --cflags libarchive yaml-0.1 openssl cjson)\"
-for f in src/*.c; do
-    echo \"\" >> \"\$LOG\"
-    echo \"===== \$f =====\" >> \"\$LOG\"
-    gcc -std=c99 -fanalyzer -Wall -Wextra -Wpedantic \\
-        -I\"${CMAKE_SOURCE_DIR}/include\" \\
-        \$PKG_CFLAGS \\
-        -c \"\$f\" -o /tmp/cpkg_analyzer.o >> \"\$LOG\" 2>&1 || true
-done
-rm -f /tmp/cpkg_analyzer.o
-echo \"Analyzer output written to \$LOG\"
-")
+target_link_libraries(cpkg PRIVATE
+    PkgConfig::LIBARCHIVE
+    PkgConfig::LIBYAML
+    PkgConfig::OPENSSL
+    PkgConfig::LIBCRYPTO
+    ${CJSON_TARGET})
 
-add_custom_target(debug-lint
-    COMMAND sh "${CMAKE_BINARY_DIR}/debug_lint.sh"
-    COMMENT "Running GCC -fanalyzer, output -> ./debug.log"
-    VERBATIM
-)
+# ---------------- Warnings ----------------
 
-# ------ 查找依赖（保持不变） ------
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBARCHIVE REQUIRED libarchive)
-pkg_check_modules(LIBYAML REQUIRED yaml-0.1)
-pkg_check_modules(OPENSSL REQUIRED openssl)
+option(CPKG_WARNINGS "Build with -Wall -Wextra -Wpedantic" ON)
+option(CPKG_WERROR "Treat warnings as errors" OFF)
+option(CPKG_ANALYZER "Run the GCC static analyser (-fanalyzer)" OFF)
 
-# 查找 cJSON（手动回退）
-pkg_check_modules(CJSON QUIET cjson)
-if(NOT CJSON_FOUND)
-    find_path(CJSON_INCLUDE_DIR NAMES cjson/cJSON.h cJSON.h
-        PATHS /usr/include /usr/local/include)
-    find_library(CJSON_LIBRARY NAMES cjson cJSON
-        PATHS /usr/lib /usr/local/lib)
-    if(CJSON_INCLUDE_DIR AND CJSON_LIBRARY)
-        set(CJSON_INCLUDE_DIRS ${CJSON_INCLUDE_DIR})
-        set(CJSON_LIBRARIES ${CJSON_LIBRARY})
-        set(CJSON_FOUND TRUE)
-    else()
-        message(FATAL_ERROR "cJSON library not found. Please install libcjson-dev.")
+if(CPKG_WARNINGS AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cpkg PRIVATE -Wall -Wextra -Wpedantic)
+    if(CPKG_WERROR)
+        target_compile_options(cpkg PRIVATE -Werror)
     endif()
 endif()
 
-target_include_directories(cpkg PRIVATE
-    ${LIBARCHIVE_INCLUDE_DIRS}
-    ${LIBYAML_INCLUDE_DIRS}
-    ${OPENSSL_INCLUDE_DIRS}
-    ${CJSON_INCLUDE_DIRS}
-)
+if(CPKG_ANALYZER)
+    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(cpkg PRIVATE -fanalyzer)
+    else()
+        message(WARNING "CPKG_ANALYZER needs GCC; the option is ignored.")
+    endif()
+endif()
 
-target_link_libraries(cpkg
-    ${LIBARCHIVE_LIBRARIES}
-    ${LIBYAML_LIBRARIES}
-    ${OPENSSL_LIBRARIES}
-    ${CJSON_LIBRARIES}
-)
+# ---------------- Installation ----------------
 
-# ===================== 安装规则 =====================
-# 1. 可执行文件
 install(TARGETS cpkg
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-)
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-# 2. 文档（README 和 LICENSE）
-install(FILES
-    ${CMAKE_SOURCE_DIR}/README.md
-    ${CMAKE_SOURCE_DIR}/LICENSE
-    DESTINATION ${CMAKE_INSTALL_DOCDIR}
-)
+# GNUInstallDirs builds CMAKE_INSTALL_DOCDIR from PROJECT_NAME, which would
+# yield share/doc/Cpkg; cpkg documents live in share/doc/cpkg.
+set(CPKG_DOCDIR "${CMAKE_INSTALL_DATADIR}/doc/cpkg")
 
-# 3. （可选）安装示例配置文件（如果项目包含 config.txt 示例）
-# install(FILES ${CMAKE_SOURCE_DIR}/config.txt.example
-#         DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples
-#         RENAME config.txt)
+install(FILES README.md LICENSE
+    DESTINATION ${CPKG_DOCDIR})
 
-# ===================== CPack 打包支持（可选） =====================
-# ===================== CPack 打包 =====================
-set(CPACK_GENERATOR "DEB;RPM;TGZ")   # 选择您需要的格式
+install(DIRECTORY docs/
+    DESTINATION ${CPKG_DOCDIR}/docs
+    FILES_MATCHING PATTERN "*.md")
 
+# ---------------- CPack ----------------
+
+set(CPACK_GENERATOR "DEB;TGZ")
 set(CPACK_PACKAGE_NAME "${PROJECT_NAME}")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "A lightweight C package manager")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "${PROJECT_DESCRIPTION}")
 set(CPACK_PACKAGE_VENDOR "Lemonade-NingYou")
-set(CPACK_PACKAGE_CONTACT "your-email@example.com")
-set(CPACK_PACKAGE_LICENSE "GPLv3")
-
-# 依赖信息（对 DEB/RPM 有效）
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "libarchive-dev, libyaml-dev, libssl-dev, libcjson-dev")
-set(CPACK_RPM_PACKAGE_REQUIRES "libarchive-devel, libyaml-devel, openssl-devel, cjson-devel")
-
-# 让包文件名更清晰（可选）
-set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}-${CPACK_PACKAGE_VERSION}-Linux")
+set(CPACK_PACKAGE_CONTACT "Lemonade-NingYou <https://github.com/Lemonade-NingYou>")
+set(CPACK_PACKAGE_HOMEPAGE_URL "${PROJECT_HOMEPAGE_URL}")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
 
 include(CPack)
-# ===================== 测试（保留） =====================
+
+# ---------------- Tests ----------------
+
 enable_testing()
-add_test(NAME SimpleCreate COMMAND cpkg -c -f test.my cpkg)
+
+find_program(BASH_PROGRAM bash)
+if(BASH_PROGRAM AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.sh")
+    add_test(NAME cpkg-cli
+        COMMAND ${BASH_PROGRAM} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_tests.sh $<TARGET_FILE:cpkg>)
+else()
+    message(STATUS "tests/run_tests.sh not found or bash missing: no tests registered")
+endif()

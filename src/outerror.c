@@ -16,124 +16,240 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#include "../include/outerror.h"
 #include <stdio.h>
-#include <stdlib.h>
 
-void ErrorArg(int errorCode) {
-	switch (errorCode) {
-		case ReadConfigFile:
-			fprintf(stderr, "Error: Failed to read configuration file.\n");
-			break;
-		case ChangeDir:
-			fprintf(stderr, "Error: Unable to change directory.\n");
-			break;
-		case CreateCpkgDir:
-			fprintf(stderr, "Error: .cpkg directory not found.\n");
-			break;
-		case CreateConfigJsonFile:
-			fprintf(stderr, "Error: Unable to create configuration JSON file.\n");
-			break;
-		case CreateLibsDir:
-			fprintf(stderr, "Error: libs directory not found.\n");
-			break;
-		case LibNotExist:
-			fprintf(stderr, "Error: Library file does not exist.\n");
-			break;
-		case CreateIncludeDir:
-			fprintf(stderr, "Error: include directory not found.\n");
-			break;
-		case IncludeNotExist:
-			fprintf(stderr, "Error: Header file does not exist.\n");
-			break;
-		case GzipConfigFile:
-			fprintf(stderr, "Error: Unable to compress configuration file.\n");
-			break;
-		case GzipPocketFile:
-			fprintf(stderr, "Error: Unable to compress libs and include directories.\n");
-			break;
-		case ParseConfigFormat:
-			fprintf(stderr, "Error: Unable to parse configuration file format.\n");
-			break;
-		case CreateEndFile:
-			fprintf(stderr, "Error: Unable to create final output file.\n");
-			break;
-        case OpenCPLFile:
-            fprintf(stderr, "Error: Unable to open CPL file.\n");
+#include "outerror.h"
+#include "utils.h"
+
+/* 下面的 switch 与 ErrorInfo 枚举一一对应：每个成员都要有分支，
+ * 且保持相同的顺序，方便两张表对照审查。 */
+void
+ErrorArg (int error_code)
+{
+    switch (error_code)
+    {
+    case Successful:
+        {
+            fprintf (stderr, "cpkg: success.\n");
             break;
-        case ReadHashError:
-            fprintf(stderr, "Error: Failed to read hash from package.\n");
+        }
+
+    // ---------------- build 构建阶段 ----------------
+    case ReadConfigFile:
+        {
+            fprintf (stderr, "cpkg: cannot read or parse config.txt.\n");
             break;
-        case InvalidMagicError:
-            fprintf(stderr, "Error: Invalid magic number (not a valid CPL package).\n");
+        }
+    case ChangeDir:
+        {
+            fprintf (stderr, "cpkg: cannot change into the project directory.\n");
             break;
-        case ReadJsonSizeError:
-            fprintf(stderr, "Error: Failed to read JSON size.\n");
+        }
+    case CreateCpkgDir:
+        {
+            fprintf (stderr, "cpkg: cannot create the .cpkg work directory.\n");
             break;
-        case ReadJsonMemoryError:
-            fprintf(stderr, "Error: Failed to read JSON compressed data.\n");
+        }
+    case CreateConfigJsonFile:
+        {
+            fprintf (stderr, "cpkg: cannot create .cpkg/config.json.\n");
             break;
-        case ReadPocketSizeError:
-            fprintf(stderr, "Error: Failed to read pocket size.\n");
+        }
+    case CreateLibsDir:
+        {
+            fprintf (stderr, "cpkg: cannot create the .cpkg/libs directory.\n");
             break;
-        case ReadPocketMemoryError:
-            fprintf(stderr, "Error: Failed to read pocket compressed data.\n");
+        }
+    case LibNotExist:
+        {
+            fprintf (stderr, "cpkg: no library file matched files.libs.\n");
             break;
-        case HashMismatchError:
-            fprintf(stderr, "Error: Package data hash mismatch (corrupted or tampered).\n");
+        }
+    case CreateIncludeDir:
+        {
+            fprintf (stderr, "cpkg: cannot create the .cpkg/include directory.\n");
             break;
-        case DecompressJsonError:
-            fprintf(stderr, "Error: Failed to decompress config.json.\n");
+        }
+    case IncludeNotExist:
+        {
+            fprintf (stderr, "cpkg: no header file matched files.include.\n");
             break;
-        case WriteTempConfigError:
-            fprintf(stderr, "Error: Failed to write temporary config file.\n");
+        }
+    case GzipConfigFile:
+        {
+            fprintf (stderr, "cpkg: cannot compress config.json.\n");
             break;
-        case ParseConfigError:
-            fprintf(stderr, "Error: Failed to parse config.json (invalid JSON).\n");
+        }
+    case MemoryAllocError:
+        {
+            fprintf (stderr, "cpkg: memory allocation failed.\n");
             break;
-        case DecompressPocketError:
-            fprintf(stderr, "Error: Failed to decompress pocket data.\n");
+        }
+    case HashComputeError:
+        {
+            fprintf (stderr, "cpkg: SHA-256 computation failed.\n");
             break;
-        case InstallLibsError:
-            fprintf(stderr, "Error: Failed to install library files.\n");
+        }
+    case GzipPocketFile:
+        {
+            fprintf (stderr, "cpkg: cannot compress the libs/include/manual bundle.\n");
             break;
-        case InstallIncludeError:
-            fprintf(stderr, "Error: Failed to install header files.\n");
+        }
+    case ParseConfigFormat:
+        {
+            fprintf (stderr, "cpkg: cannot serialise the configuration to JSON.\n");
             break;
-        case CreateManifestError:
-            fprintf(stderr, "Error: Failed to create installation manifest.\n");
+        }
+    case CreateEndFile:
+        {
+            fprintf (stderr, "cpkg: cannot create the output .cpl file.\n");
             break;
-        case CreateTempDirError:
-            fprintf(stderr, "Error: Failed to create temporary directory.\n");
+        }
+    case ManualNotExist:
+        {
+            fprintf (stderr, "cpkg: no manual file matched files.manual.\n");
             break;
-        case ReadRecordInformationError:
-            fprintf(stderr, "Error: Failed to read installation record information.\n");
+        }
+    case CreateManualDir:
+        {
+            fprintf (stderr, "cpkg: cannot create the .cpkg/manual directory.\n");
             break;
-        case RemoveFilesError:
-            fprintf(stderr, "Error: Failed to remove files during uninstallation.\n");
+        }
+    case InvalidPackageName:
+        {
+            fprintf (stderr, "cpkg: PocketName may only contain [A-Za-z0-9._+-] "
+                             "and must not start with '.' or '-'.\n");
             break;
-        case NoTranslationManual:
-            fprintf(stderr, "Error: Manual does not exist.\n");
+        }
+
+    // ---------------- install 安装阶段 ----------------
+    case OpenCPLFile:
+        {
+            fprintf (stderr, "cpkg: cannot open the .cpl package.\n");
             break;
-        case CantOpenManual:
-            fprintf(stderr, "Error: Unable to open manual file.\n");
+        }
+    case ReadHashError:
+        {
+            fprintf (stderr, "cpkg: cannot read the embedded SHA-256 digest.\n");
             break;
-        case InstallManualsError:
-            fprintf(stderr, "Error: Failed to install manual files.\n");
+        }
+    case InvalidMagicError:
+        {
+            fprintf (stderr, "cpkg: invalid magic bytes (not a .cpl package).\n");
             break;
-            case MemoryAllocError:
-            fprintf(stderr, "Error: Memory allocation failed.\n");
+        }
+    case ReadJsonSizeError:
+        {
+            fprintf (stderr, "cpkg: cannot read the configuration block size.\n");
             break;
-        case HashComputeError:
-            fprintf(stderr, "Error: SHA-256 hash computation failed.\n");
+        }
+    case ReadJsonMemoryError:
+        {
+            fprintf (stderr, "cpkg: cannot read the compressed configuration block.\n");
             break;
-        case ManualNotExist:
-            fprintf(stderr, "Error: Manual files do not exist.\n");
+        }
+    case ReadPocketSizeError:
+        {
+            fprintf (stderr, "cpkg: cannot read the payload block size.\n");
             break;
-        case CreateManualDir:
-            fprintf(stderr, "Error: Unable to create manual directory.\n");
+        }
+    case ReadPocketMemoryError:
+        {
+            fprintf (stderr, "cpkg: cannot read the compressed payload block.\n");
             break;
-		default:
-			fprintf(stderr, "Unknown error code: %d\n", errorCode);
-	}
+        }
+    case HashMismatchError:
+        {
+            fprintf (stderr, "cpkg: package digest mismatch (corrupted or tampered with).\n");
+            break;
+        }
+    case DecompressJsonError:
+        {
+            fprintf (stderr, "cpkg: cannot decompress the configuration block.\n");
+            break;
+        }
+    case WriteTempConfigError:
+        {
+            fprintf (stderr, "cpkg: cannot write the temporary configuration.\n");
+            break;
+        }
+    case ParseConfigError:
+        {
+            fprintf (stderr, "cpkg: cannot parse the embedded configuration (invalid JSON).\n");
+            break;
+        }
+    case DecompressPocketError:
+        {
+            fprintf (stderr, "cpkg: cannot extract the payload archive.\n");
+            break;
+        }
+    case InstallLibsError:
+        {
+            fprintf (stderr, "cpkg: cannot install library files.\n");
+            break;
+        }
+    case InstallIncludeError:
+        {
+            fprintf (stderr, "cpkg: cannot install header files.\n");
+            break;
+        }
+    case CreateManifestError:
+        {
+            fprintf (stderr, "cpkg: cannot write the installation manifest.\n");
+            break;
+        }
+    case CreateTempDirError:
+        {
+            fprintf (stderr, "cpkg: cannot create the temporary directory.\n");
+            break;
+        }
+    case ReadRecordInformationError:
+        {
+            fprintf (stderr, "cpkg: cannot read the installation manifest.\n");
+            break;
+        }
+    case InstallManualsError:
+        {
+            fprintf (stderr, "cpkg: cannot install manual files.\n");
+            break;
+        }
+    case PermissionError:
+        {
+            fprintf (stderr, "cpkg: this operation writes to system directories; "
+                             "run it as root (sudo).\n");
+            break;
+        }
+
+    // ---------------- remove 卸载阶段 ----------------
+    case RemoveFilesError:
+        {
+            fprintf (stderr, "cpkg: one or more files could not be removed.\n");
+            break;
+        }
+
+    // ---------------- list 列表阶段 ----------------
+    case OpenWorkDirError:
+        {
+            fprintf (stderr, "cpkg: cannot open the manifest directory %s.\n", WORK_DIR);
+            break;
+        }
+
+    // ---------------- manual 手册阶段 ----------------
+    case NoTranslationManual:
+        {
+            fprintf (stderr, "cpkg: no manual is installed for this package.\n");
+            break;
+        }
+    case CantOpenManual:
+        {
+            fprintf (stderr, "cpkg: cannot open the manual file.\n");
+            break;
+        }
+
+    default:
+        {
+            fprintf (stderr, "cpkg: unknown error code %d.\n", error_code);
+            break;
+        }
+    }
 }

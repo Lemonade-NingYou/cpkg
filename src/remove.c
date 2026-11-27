@@ -16,126 +16,182 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#include "utils.h"
-#include "outerror.h"
-#include "openapi.h"
 #include <cjson/cJSON.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <errno.h>
-#include <limits.h>
+
+#include "openapi.h"
+#include "outerror.h"
+#include "utils.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
 
-/* 仅允许删除以下前缀内的文件，防止 manifest 被篡改后任意删除系统文件 */
-static const char *allowed_prefixes[] = {
-    "/usr/lib/",
-    "/usr/include/",
-    "/usr/share/cpkg/manual/",
-    NULL
-};
+/* 只允许删除这些前缀之下的文件，
+ * 避免被篡改的清单用来删除任意系统文件。 */
+static const char *const g_allowed_prefixes[] = { "/usr/lib/", "/usr/include/", MANUAL_PATH, NULL };
 
-static int is_safe_to_unlink(const char *path) {
-    if (!path) return 0;
-    if (path[0] != '/') return 0;
-    if (strstr(path, "/../") != NULL) return 0;
-    for (int i = 0; allowed_prefixes[i]; i++) {
-        if (strncmp(path, allowed_prefixes[i], strlen(allowed_prefixes[i])) == 0)
-            return 1;
+/* 当 `path` 为绝对路径、不含路径穿越成分且以允许的前缀开头时返回 true。 */
+static bool
+IsSafeToUnlink (const char *path)
+{
+    size_t i;
+
+    if (path == NULL || path[0] != '/')
+        return false;
+    if (strstr (path, "/../") != NULL)
+        return false;
+
+    for (i = 0; g_allowed_prefixes[i] != NULL; i++)
+    {
+        size_t prefix_len = strlen (g_allowed_prefixes[i]);
+
+        if (strncmp (path, g_allowed_prefixes[i], prefix_len) == 0)
+            return true;
     }
-    return 0;
+
+    return false;
 }
 
-int CPKG_remove(char *PocketName) {
-    // 1. 上锁
-    GetLock();
+/* 把整个文件读入以 NUL 结尾的堆缓冲区。 */
+static char *
+ReadWholeFile (const char *path)
+{
+    FILE *fp = NULL;
+    char *buffer = NULL;
+    long size;
 
-    // 2. 拼接记录文件路径并读取
-    char record_path[PATH_MAX];
-    snprintf(record_path, sizeof(record_path), "%s/%s.json", WORK_DIR, PocketName);
-    FILE *fp = fopen(record_path, "r");
-    if (fp == NULL) {
-        ReleaseLock();
-        return ReadRecordInformationError;
-    }
+    fp = fopen (path, "rb");
+    if (fp == NULL)
+        return NULL;
 
-    fseek(fp, 0, SEEK_END);
-    long file_size = ftell(fp);
-    fseek(fp, 0, SEEK_SET);
-    if (file_size <= 0) {
-        fclose(fp);
-        ReleaseLock();
-        return ReadRecordInformationError;
-    }
+    if (fseek (fp, 0, SEEK_END) != 0 || (size = ftell (fp)) <= 0 || fseek (fp, 0, SEEK_SET) != 0)
+        goto out;
 
-    char *json_str = (char *)malloc(file_size + 1);
-    if (!json_str) {
-        fclose(fp);
-        ReleaseLock();
-        return MemoryAllocError;
-    }
-    size_t bytes_read = fread(json_str, 1, file_size, fp);
-    json_str[bytes_read] = '\0';
-    fclose(fp);
+    buffer = malloc ((size_t) size + 1);
+    if (buffer == NULL)
+        goto out;
 
-    cJSON *root = cJSON_Parse(json_str);
-    free(json_str);
-    if (!root) {
-        ReleaseLock();
-        return ParseConfigError;
-    }
+    buffer[fread (buffer, 1, (size_t) size, fp)] = '\0';
 
-    cJSON *files_array = cJSON_GetObjectItem(root, "installed_files");
-    if (!cJSON_IsArray(files_array)) {
-        cJSON_Delete(root);
-        ReleaseLock();
-        return ParseConfigError;
-    }
+out:
+    fclose (fp);
+    return buffer;
+}
 
-    int array_size = cJSON_GetArraySize(files_array);
-    int delete_failures = 0;
+/* 删除 `files` 中的每个条目，返回失败个数。 */
+static int
+UnlinkInstalledFiles (const cJSON *files)
+{
+    const cJSON *item = NULL;
+    int failures = 0;
 
-    // 3. 删除记录里的所有文件（带安全校验）
-    for (int i = 0; i < array_size; i++) {
-        cJSON *item = cJSON_GetArrayItem(files_array, i);
-        if (cJSON_IsString(item)) {
-            const char *file_path = item->valuestring;
-            if (!is_safe_to_unlink(file_path)) {
-                fprintf(stderr, "Warning: refusing to delete unsafe path %s\n", file_path);
-                delete_failures++;
-                continue;
-            }
-            if (unlink(file_path) != 0) {
-                fprintf(stderr, "Warning: failed to delete %s: %s\n", file_path, strerror(errno));
-                delete_failures++;
-            }
+    cJSON_ArrayForEach (item, files)
+    {
+        const char *file_path = NULL;
+
+        if (!cJSON_IsString (item) || item->valuestring == NULL)
+            continue;
+
+        file_path = item->valuestring;
+        if (!IsSafeToUnlink (file_path))
+        {
+            fprintf (stderr, "cpkg: warning: refusing to delete unsafe path %s\n", file_path);
+            failures++;
+            continue;
+        }
+
+        if (unlink (file_path) != 0)
+        {
+            fprintf (stderr, "cpkg: warning: cannot delete %s: %s\n", file_path, strerror (errno));
+            failures++;
         }
     }
 
-    // 4. 尝试删除手册目录（空目录）
-    char manual_dir[PATH_MAX];
-    snprintf(manual_dir, sizeof(manual_dir), "%s%s", MANUAL_PATH, PocketName);
-    rmdir(manual_dir);
+    return failures;
+}
 
-    // 5. 删除记录文件本身
-    if (remove(record_path) != 0) {
-        fprintf(stderr, "Warning: failed to remove manifest file %s: %s\n", record_path, strerror(errno));
-        delete_failures++;
+// 删除该包的手册目录；此处预期该目录已经为空。
+static void
+RemoveManualDirectory (const char *pocket_name)
+{
+    char manual_dir[PATH_MAX];
+
+    if (snprintf (manual_dir, sizeof (manual_dir), "%s%s", MANUAL_PATH, pocket_name) >=
+        (int) sizeof (manual_dir))
+        return;
+
+    if (rmdir (manual_dir) != 0 && errno != ENOENT && errno != ENOTEMPTY && errno != EEXIST)
+        fprintf (stderr, "cpkg: warning: cannot remove %s: %s\n", manual_dir, strerror (errno));
+}
+
+int
+CPKG_remove (char *pocket_name)
+{
+    char manifest_path[PATH_MAX];
+    char *json_text = NULL;
+    cJSON *root = NULL;
+    const cJSON *files = NULL;
+    int failures = 0;
+
+    if (!IsSafePackageName (pocket_name))
+        return InvalidPackageName;
+
+    if (snprintf (manifest_path, sizeof (manifest_path), "%s/%s.json", WORK_DIR, pocket_name) >=
+        (int) sizeof (manifest_path))
+        return ReadRecordInformationError;
+
+    GetLock ();
+
+    json_text = ReadWholeFile (manifest_path);
+    if (json_text == NULL)
+    {
+        ReleaseLock ();
+        return ReadRecordInformationError;
     }
 
-    cJSON_Delete(root);
+    root = cJSON_Parse (json_text);
+    free (json_text);
+    if (root == NULL)
+    {
+        ReleaseLock ();
+        return ParseConfigError;
+    }
 
-    if (delete_failures > 0) {
-        fprintf(stderr, "Package removed with %d error(s)\n", delete_failures);
-        ReleaseLock();
+    files = cJSON_GetObjectItemCaseSensitive (root, "installed_files");
+    if (!cJSON_IsArray (files))
+    {
+        cJSON_Delete (root);
+        ReleaseLock ();
+        return ParseConfigError;
+    }
+
+    failures += UnlinkInstalledFiles (files);
+    cJSON_Delete (root);
+
+    RemoveManualDirectory (pocket_name);
+
+    if (remove (manifest_path) != 0)
+    {
+        fprintf (stderr, "cpkg: warning: cannot remove manifest %s: %s\n", manifest_path,
+                 strerror (errno));
+        failures++;
+    }
+
+    ReleaseLock ();
+
+    if (failures > 0)
+    {
+        fprintf (stderr, "cpkg: package removed with %d error(s).\n", failures);
         return RemoveFilesError;
     }
 
-    printf("Package Remove successfully\n");
-    ReleaseLock();
+    printf ("Package %s removed successfully.\n", pocket_name);
     return Successful;
 }

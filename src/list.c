@@ -16,137 +16,179 @@
  * You should have received a copy of the GNU General Public License
  * along with cpkg. If not, see <https://www.gnu.org/licenses/>.
  */
-#include "utils.h"
-#include "outerror.h"
-#include "openapi.h"
 #include <cjson/cJSON.h>
 #include <dirent.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <limits.h>
-#include <errno.h>
+
+#include "openapi.h"
+#include "outerror.h"
+#include "utils.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
 
-/**
- * @brief 列出所有已安装的包。
- * @return 成功返回 Successful (0)，失败返回错误码（如目录打开失败）。
- */
-int CPKG_list(void) {
-    DIR *dir = opendir(WORK_DIR);
-    if (!dir) {
-        fprintf(stderr, "Failed to open work directory %s: %s\n", WORK_DIR, strerror(errno));
-        return ReadRecordInformationError;  // 复用现有错误码
+#define MANIFEST_SUFFIX ".json"
+#define MANIFEST_SUFFIX_LEN 5
+#define AUTHORS_BUFFER_LEN 1024
+
+/* 返回 JSON 字符串成员的可打印值，缺失时返回 "N/A"。 */
+static const char *
+JsonString (const cJSON *root, const char *key)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive (root, key);
+
+    if (cJSON_IsString (item) && item->valuestring != NULL && item->valuestring[0] != '\0')
+        return item->valuestring;
+
+    return "N/A";
+}
+
+/* 把 authors 数组拼成以逗号分隔的单行文本。 */
+static void
+FormatAuthors (const cJSON *root, char *out, size_t out_size)
+{
+    const cJSON *authors = cJSON_GetObjectItemCaseSensitive (root, "authors");
+    const cJSON *item = NULL;
+    size_t used = 0;
+
+    out[0] = '\0';
+    if (!cJSON_IsArray (authors))
+        return;
+
+    cJSON_ArrayForEach (item, authors)
+    {
+        int written;
+
+        if (!cJSON_IsString (item) || item->valuestring == NULL)
+            continue;
+
+        written =
+            snprintf (out + used, out_size - used, "%s%s", used > 0 ? ", " : "", item->valuestring);
+        if (written < 0 || (size_t) written >= out_size - used)
+        {
+            out[out_size - 1] = '\0'; // Truncated: keep the string terminated.
+            return;
+        }
+        used += (size_t) written;
+    }
+}
+
+/* 把整个清单文件读入以 NUL 结尾的缓冲区。 */
+static char *
+ReadWholeFile (const char *path)
+{
+    FILE *fp = NULL;
+    char *buffer = NULL;
+    long size;
+
+    fp = fopen (path, "rb");
+    if (fp == NULL)
+        return NULL;
+
+    if (fseek (fp, 0, SEEK_END) != 0 || (size = ftell (fp)) <= 0 || fseek (fp, 0, SEEK_SET) != 0)
+        goto out;
+
+    buffer = malloc ((size_t) size + 1);
+    if (buffer == NULL)
+        goto out;
+
+    buffer[fread (buffer, 1, (size_t) size, fp)] = '\0';
+
+out:
+    fclose (fp);
+    return buffer;
+}
+
+/* 打印单个清单。出错只给警告、绝不中断列表输出，
+ * 这样某个文件损坏也不会导致其它包无法显示。 */
+static void
+PrintManifest (const char *file_path)
+{
+    char *content = NULL;
+    cJSON *root = NULL;
+    char authors[AUTHORS_BUFFER_LEN];
+
+    content = ReadWholeFile (file_path);
+    if (content == NULL)
+    {
+        fprintf (stderr, "cpkg: warning: cannot read %s: %s\n", file_path, strerror (errno));
+        return;
     }
 
-    struct dirent *entry;
+    root = cJSON_Parse (content);
+    free (content);
+    if (root == NULL)
+    {
+        fprintf (stderr, "cpkg: warning: invalid JSON in %s\n", file_path);
+        return;
+    }
+
+    FormatAuthors (root, authors, sizeof (authors));
+
+    printf ("Package: %s\n", JsonString (root, "PocketName"));
+    printf ("  Version: %s\n", JsonString (root, "version"));
+    printf ("  Authors: %s\n", authors[0] != '\0' ? authors : "None");
+    printf ("  License: %s\n", JsonString (root, "license"));
+    printf ("  Description: %s\n", JsonString (root, "description"));
+    printf ("  Homepage: %s\n", JsonString (root, "homepage"));
+    printf ("  Repository: %s\n", JsonString (root, "repository"));
+    printf ("----------------------------------------\n");
+
+    cJSON_Delete (root);
+}
+
+int
+CPKG_list (void)
+{
+    DIR *dir = NULL;
+    struct dirent *entry = NULL;
     int found = 0;
 
-    while ((entry = readdir(dir)) != NULL) {
+    dir = opendir (WORK_DIR);
+    if (dir == NULL)
+    {
+        if (errno == ENOENT)
+        {
+            printf ("No installed packages found.\n");
+            return Successful;
+        }
+        fprintf (stderr, "cpkg: cannot open %s: %s\n", WORK_DIR, strerror (errno));
+        return OpenWorkDirError;
+    }
+
+    while ((entry = readdir (dir)) != NULL)
+    {
         const char *name = entry->d_name;
-        size_t len = strlen(name);
-        // 仅处理 .json 后缀的文件
-        if (len < 5 || strcmp(name + len - 5, ".json") != 0)
+        size_t len = strlen (name);
+        char file_path[PATH_MAX];
+
+        if (len <= MANIFEST_SUFFIX_LEN ||
+            strcmp (name + len - MANIFEST_SUFFIX_LEN, MANIFEST_SUFFIX) != 0)
             continue;
 
-        char filepath[PATH_MAX];
-        snprintf(filepath, sizeof(filepath), "%s/%s", WORK_DIR, name);
-
-        FILE *fp = fopen(filepath, "r");
-        if (!fp) {
-            fprintf(stderr, "Warning: cannot open %s: %s\n", filepath, strerror(errno));
-            continue;
-        }
-
-        // 读取整个文件
-        fseek(fp, 0, SEEK_END);
-        long size = ftell(fp);
-        fseek(fp, 0, SEEK_SET);
-        if (size <= 0) {
-            fclose(fp);
-            fprintf(stderr, "Warning: empty file %s\n", filepath);
+        if (snprintf (file_path, sizeof (file_path), "%s/%s", WORK_DIR, name) >=
+            (int) sizeof (file_path))
+        {
+            fprintf (stderr, "cpkg: warning: manifest path too long: %s\n", name);
             continue;
         }
 
-        char *content = (char*)malloc(size + 1);
-        if (!content) {
-            fclose(fp);
-            fprintf(stderr, "Warning: memory allocation failed for %s\n", filepath);
-            continue;
-        }
-        size_t readbytes = fread(content, 1, size, fp);
-        content[readbytes] = '\0';
-        fclose(fp);
+        if (found == 0)
+            printf ("Installed packages:\n");
 
-        // 解析 JSON
-        cJSON *root = cJSON_Parse(content);
-        free(content);
-        if (!root) {
-            fprintf(stderr, "Warning: invalid JSON in %s\n", filepath);
-            continue;
-        }
-
-        // 提取字段
-        cJSON *pname = cJSON_GetObjectItem(root, "PocketName");
-        cJSON *ver = cJSON_GetObjectItem(root, "version");
-        cJSON *authors = cJSON_GetObjectItem(root, "authors");
-        cJSON *license = cJSON_GetObjectItem(root, "license");
-        cJSON *desc = cJSON_GetObjectItem(root, "description");
-        cJSON *home = cJSON_GetObjectItem(root, "homepage");
-        cJSON *repo = cJSON_GetObjectItem(root, "repository");
-
-        const char *pname_str = cJSON_IsString(pname) ? pname->valuestring : "N/A";
-        const char *ver_str = cJSON_IsString(ver) ? ver->valuestring : "N/A";
-        const char *license_str = cJSON_IsString(license) ? license->valuestring : "N/A";
-        const char *desc_str = cJSON_IsString(desc) ? desc->valuestring : "N/A";
-        const char *home_str = cJSON_IsString(home) ? home->valuestring : "N/A";
-        const char *repo_str = cJSON_IsString(repo) ? repo->valuestring : "N/A";
-
-        // 处理 authors 数组 → 转为逗号分隔的字符串
-        char authors_str[1024] = "None";
-        if (cJSON_IsArray(authors)) {
-            int count = cJSON_GetArraySize(authors);
-            if (count > 0) {
-                char buf[1024] = "";
-                for (int i = 0; i < count; i++) {
-                    cJSON *item = cJSON_GetArrayItem(authors, i);
-                    if (cJSON_IsString(item)) {
-                        if (i > 0) strcat(buf, ", ");
-                        strcat(buf, item->valuestring);
-                    }
-                }
-                if (strlen(buf) > 0) {
-                    strncpy(authors_str, buf, sizeof(authors_str) - 1);
-                    authors_str[sizeof(authors_str)-1] = '\0';
-                }
-            }
-        }
-
-        // 打印包信息（首次打印表头）
-        if (found == 0) {
-            printf("Installed packages:\n");
-        }
-        printf("Package: %s\n", pname_str);
-        printf("  Version: %s\n", ver_str);
-        printf("  Authors: %s\n", authors_str);
-        printf("  License: %s\n", license_str);
-        printf("  Description: %s\n", desc_str);
-        printf("  Homepage: %s\n", home_str);
-        printf("  Repository: %s\n", repo_str);
-        printf("----------------------------------------\n");
-
+        PrintManifest (file_path);
         found++;
-        cJSON_Delete(root);
     }
 
-    closedir(dir);
+    closedir (dir);
 
-    if (found == 0) {
-        printf("No installed packages found.\n");
-    }
+    if (found == 0)
+        printf ("No installed packages found.\n");
 
     return Successful;
 }
